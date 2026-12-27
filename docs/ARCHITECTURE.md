@@ -22,11 +22,13 @@ The first initialization may require a substantial download and GPU memory. Both
 
 The theme key is `ai-benchmark:theme:v1`. The selected value is applied to the document root's `data-theme` attribute and color scheme.
 
-Run history uses `ai-benchmark:run-history:v1` and stores up to 30 runs newest first. It contains the prompt, model identifiers, generated responses, manual scores, and duration. Reads and writes are guarded against malformed data and unavailable storage. Restored historical runs remain readable even if their previous provider identifiers are no longer selectable for new comparisons.
+Run history uses `ai-benchmark:run-history:v1` and stores up to 30 runs newest first. It contains the prompt, model identifiers, generated responses, manual scores, optional scoring weights, and duration. Reads and writes are guarded against malformed data and unavailable storage. Restored historical runs remain readable even if their previous provider identifiers are no longer selectable for new comparisons, and runs saved without weights default to equal weights (`1:1:1`).
 
 ## Evaluation and scoring
 
-The comparison view records streamed responses and supports manual accuracy, tone, and speed scoring. Winner calculation requires all three dimensions for both models; missing values leave the comparison unscored. Scores are subjective. The open benchmark directory is a source index only and does not execute official benchmark tasks or claim official scores.
+The comparison view records streamed responses and supports manual accuracy, tone (displayed as Clarity), and speed scoring with configurable criterion weights (`lib/scoring.ts`). Equal weights (`{ accuracy: 1, tone: 1, speed: 1 }`) are used by default, and omitted criterion weights in partial weight configurations fall back to `1`.
+
+Weights must be finite non-negative numbers with a positive sum; invalid weight configurations are rejected and leave the comparison unscored. Setting a criterion weight to `0` excludes that dimension from both the weighted score and completion requirements, while every criterion with weight `> 0` must be scored for both models before a winner is declared. Weighted totals are normalized to a consistent `0-10` score range regardless of weight magnitude, persisted with saved runs, and included in JSON exports alongside the score range and per-model weighted scores. Scores are subjective. The open benchmark directory is a source index only and does not execute official benchmark tasks or claim official scores.
 
 ## Static deployment
 

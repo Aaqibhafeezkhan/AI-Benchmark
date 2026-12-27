@@ -4,21 +4,22 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { PromptInput } from "@/components/PromptInput"
 import { ModelPane } from "@/components/ModelPane"
 import { Scorecard } from "@/components/Scorecard"
+import { ScoringWeightsPanel } from "@/components/ScoringWeightsPanel"
 import { WinnerBar } from "@/components/WinnerBar"
 import { BenchmarkLibrary } from "@/components/BenchmarkLibrary"
 import { LOCAL_MODELS, DEFAULT_LOCAL_PAIR, type LocalModel } from "@/lib/local-models"
-import { determineWinner, emptyScore } from "@/lib/scoring"
-import type { ScoreEntry } from "@/lib/types"
-
-type SavedRun = {
-  id: string
-  createdAt: string
-  prompt: string
-  selectedModels: [string, string]
-  responses: Record<string, string>
-  scores: Record<string, ScoreEntry>
-  durationMs: number
-}
+import {
+  areEqualWeights,
+  calculateWeightedScore,
+  DEFAULT_SCORE_WEIGHTS,
+  determineWinner,
+  emptyScore,
+  resolveScoreWeights,
+  sanitizeSavedRunWeights,
+  SCORE_RANGE,
+  validateScoreWeights,
+} from "@/lib/scoring"
+import type { SavedRun, ScoreEntry, ScoreWeights } from "@/lib/types"
 
 const HISTORY_KEY = "ai-benchmark:run-history:v1"
 const MAX_RUNS = 30
@@ -33,28 +34,48 @@ async function createLocalEngine(modelIds: string[], onProgress: (message: strin
   })
 }
 
-function readHistory(): SavedRun[] {
+function readHistory(): { runs: SavedRun[]; unreadable: boolean } {
   try {
-    const value: unknown = JSON.parse(window.localStorage.getItem(HISTORY_KEY) || "[]")
-    if (!Array.isArray(value)) return []
-    return value.filter((run): run is SavedRun => Boolean(run && typeof run.id === "string" && typeof run.prompt === "string" && Array.isArray(run.selectedModels) && run.responses && typeof run.responses === "object")).slice(0, MAX_RUNS)
+    const raw = window.localStorage.getItem(HISTORY_KEY)
+    if (raw === null) return { runs: [], unreadable: false }
+    const value: unknown = JSON.parse(raw)
+    if (!Array.isArray(value)) return { runs: [], unreadable: true }
+    const runs = value
+      .filter((run): run is SavedRun => Boolean(run && typeof run.id === "string" && typeof run.prompt === "string" && Array.isArray(run.selectedModels) && run.responses && typeof run.responses === "object"))
+      .slice(0, MAX_RUNS)
+      .map((run) => sanitizeSavedRunWeights(run))
+    return { runs, unreadable: false }
   } catch {
-    return []
+    return { runs: [], unreadable: true }
   }
 }
 
-function saveHistory(run: SavedRun): SavedRun[] {
-  const next = [run, ...readHistory().filter((item) => item.id !== run.id)].slice(0, MAX_RUNS)
+function persistHistory(next: SavedRun[]): boolean {
   try {
     window.localStorage.setItem(HISTORY_KEY, JSON.stringify(next))
+    return true
   } catch {
-    return next
+    return false
   }
-  return next
 }
 
-function getModel(id: string): LocalModel {
-  return LOCAL_MODELS.find((model) => model.id === id) ?? { id, label: id + " (saved run)", size: "Historical", description: "Saved from an earlier version" }
+function saveHistory(run: SavedRun, fallbackHistory: readonly SavedRun[]): { runs: SavedRun[]; persisted: boolean } {
+  const stored = readHistory()
+  const base = stored.unreadable ? fallbackHistory : stored.runs
+  const next = [run, ...base.filter((item) => item.id !== run.id)].slice(0, MAX_RUNS)
+  return { runs: next, persisted: !stored.unreadable && persistHistory(next) }
+}
+
+function getModel(id: string, modelLabels?: Record<string, string>): LocalModel {
+  const local = LOCAL_MODELS.find((model) => model.id === id)
+  const savedLabel = modelLabels?.[id]
+  if (local) return savedLabel ? { ...local, label: savedLabel } : local
+  return {
+    id,
+    label: savedLabel || id + " (saved run)",
+    size: "Historical",
+    description: "Saved from an earlier version",
+  }
 }
 
 export function CompareView() {
@@ -62,18 +83,27 @@ export function CompareView() {
   const [selectedModels, setSelectedModels] = useState<[string, string]>(DEFAULT_LOCAL_PAIR)
   const [responses, setResponses] = useState<Record<string, string>>({})
   const [scores, setScores] = useState<Record<string, ScoreEntry>>({})
+  const [weights, setWeights] = useState<ScoreWeights | null>(() => ({ ...DEFAULT_SCORE_WEIGHTS }))
+  const [weightsResetSignal, setWeightsResetSignal] = useState(0)
   const [progress, setProgress] = useState<Record<string, string>>({})
   const [history, setHistory] = useState<SavedRun[]>([])
   const [isStreaming, setIsStreaming] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [deviceReady, setDeviceReady] = useState<boolean | null>(null)
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
+  const [activeModelLabels, setActiveModelLabels] = useState<Record<string, string>>({})
+  const historyRef = useRef<SavedRun[]>([])
   const engineRef = useRef<Awaited<ReturnType<typeof createLocalEngine>> | null>(null)
   const engineKeyRef = useRef("")
   const abortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
-    setHistory(readHistory())
+    const initial = readHistory()
+    historyRef.current = initial.runs
+    setHistory(initial.runs)
+    if (initial.unreadable) {
+      setError("Saved run history could not be read from browser storage.")
+    }
     let cancelled = false
     async function checkDevice() {
       const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu
@@ -96,7 +126,7 @@ export function CompareView() {
     }
   }, [])
 
-  const models = selectedModels.map(getModel)
+  const models = selectedModels.map((id) => getModel(id, activeModelLabels))
   const canExport = selectedModels.some((id) => Boolean(responses[id]))
 
   const handleModelChange = (slot: 0 | 1, modelId: string) => {
@@ -108,11 +138,16 @@ export function CompareView() {
     setResponses({})
     setScores({})
     setActiveRunId(null)
+    setActiveModelLabels({})
   }
 
   const handleCompare = useCallback(async () => {
     if (!prompt.trim() || isStreaming) return
     setError(null)
+    if (weights === null) {
+      setError("Fix invalid scoring weights before starting a new comparison.")
+      return
+    }
     if (!selectedModels.every((id) => LOCAL_MODELS.some((model) => model.id === id))) {
       setError("This restored run uses historical hosted or simulated model IDs. Choose two current local models before starting a new comparison.")
       return
@@ -135,6 +170,7 @@ export function CompareView() {
     setScores({})
     setProgress({})
     setActiveRunId(null)
+    setActiveModelLabels({})
     const startedAt = Date.now()
     const controller = new AbortController()
     abortRef.current = controller
@@ -190,10 +226,16 @@ export function CompareView() {
           selectedModels: [...selectedModels] as [string, string],
           responses: results,
           scores: {},
+          weights: { ...weights },
           durationMs: Date.now() - startedAt,
         }
         setActiveRunId(run.id)
-        setHistory(saveHistory(run))
+        const saved = saveHistory(run, historyRef.current)
+        historyRef.current = saved.runs
+        setHistory(saved.runs)
+        if (!saved.persisted) {
+          setError("Comparison completed for this session but could not be saved in browser storage.")
+        }
       }
     } catch (cause) {
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Could not initialize local inference.")
@@ -202,25 +244,32 @@ export function CompareView() {
       setIsStreaming(false)
       setProgress({})
     }
-  }, [prompt, selectedModels, isStreaming, deviceReady])
+  }, [prompt, selectedModels, isStreaming, deviceReady, weights])
 
   function stopGeneration() {
     abortRef.current?.abort()
     if (engineRef.current) engineRef.current.interruptGenerate()
   }
 
+  function updateActiveRun(changes: Pick<SavedRun, "scores"> | Required<Pick<SavedRun, "weights">>) {
+    if (!activeRunId) return
+    const run = historyRef.current.find((item) => item.id === activeRunId)
+    if (!run) return
+    const saved = saveHistory({ ...run, ...changes }, historyRef.current)
+    historyRef.current = saved.runs
+    setHistory(saved.runs)
+    if (!saved.persisted) setError("This change could not be saved in browser storage.")
+  }
+
   function handleScore(modelId: string, field: keyof ScoreEntry, value: number) {
     const nextScores = { ...scores, [modelId]: { ...emptyScore(), ...(scores[modelId] ?? {}), [field]: value } }
     setScores(nextScores)
-    if (activeRunId) {
-      const run = history.find((item) => item.id === activeRunId)
-      if (run) {
-        const updated = { ...run, scores: nextScores }
-        const next = [updated, ...history.filter((item) => item.id !== activeRunId)].slice(0, MAX_RUNS)
-        setHistory(next)
-        try { window.localStorage.setItem(HISTORY_KEY, JSON.stringify(next)) } catch { setError("Scores updated for this session but could not be saved in browser storage.") }
-      }
-    }
+    updateActiveRun({ scores: nextScores })
+  }
+
+  function handleWeightsChange(nextWeights: ScoreWeights | null) {
+    setWeights(nextWeights)
+    if (nextWeights) updateActiveRun({ weights: nextWeights })
   }
 
   function restoreRun(run: SavedRun) {
@@ -228,12 +277,37 @@ export function CompareView() {
     setSelectedModels(run.selectedModels)
     setResponses(run.responses)
     setScores(run.scores || {})
+    setWeights(resolveScoreWeights(run.weights))
+    setWeightsResetSignal((current) => current + 1)
     setActiveRunId(run.id)
+    setActiveModelLabels(run.modelLabels || {})
     setError(null)
   }
 
   function exportRun() {
-    const payload = { exportedAt: new Date().toISOString(), prompt, models: models.map((model) => ({ ...model, response: responses[model.id] || "", score: scores[model.id] || null })), winner: determineWinner(selectedModels, scores) }
+    if (weights === null) {
+      setError("Fix invalid scoring weights before exporting this run.")
+      return
+    }
+    const validated = validateScoreWeights(weights)
+    if (!validated.valid) {
+      setError(validated.error)
+      return
+    }
+    const activeWeights = validated.weights
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      prompt,
+      models: models.map((model) => ({
+        ...model,
+        response: responses[model.id] || "",
+        score: scores[model.id] || null,
+        weightedScore: calculateWeightedScore(scores[model.id], activeWeights),
+      })),
+      weights: activeWeights,
+      scoreRange: SCORE_RANGE,
+      winner: determineWinner(selectedModels, scores, activeWeights),
+    }
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }))
     const anchor = document.createElement("a")
     anchor.href = url
@@ -255,14 +329,19 @@ export function CompareView() {
       <div className="grid gap-4 xl:grid-cols-2">
         {models.map((model) => <ModelPane key={model.id} model={model} response={responses[model.id] || ""} isStreaming={isStreaming && Boolean(progress[model.id])} progress={progress[model.id] || ""} />)}
       </div>
+      <ScoringWeightsPanel key={weightsResetSignal} weights={weights} disabled={isStreaming} onChange={handleWeightsChange} />
       <div className="grid gap-4 xl:grid-cols-2">
-        {models.map((model) => <Scorecard key={model.id} modelId={model.id} modelLabel={model.label} modelColor={model.id === selectedModels[0] ? "#71e0c1" : "#a99cff"} score={scores[model.id]} disabled={!responses[model.id] || isStreaming} onScore={handleScore} />)}
+        {models.map((model) => <Scorecard key={model.id} modelId={model.id} modelLabel={model.label} modelColor={model.id === selectedModels[0] ? "#71e0c1" : "#a99cff"} score={scores[model.id]} weights={weights} disabled={!responses[model.id] || isStreaming} onScore={handleScore} />)}
       </div>
-      {canExport ? <button type="button" onClick={exportRun} className="rounded-xl border border-white/10 px-4 py-2 text-sm text-slate-200 hover:bg-white/[0.05]">Export run as JSON</button> : null}
-      <WinnerBar models={models.map((model) => ({ ...model, personality: "local", color: model.id === selectedModels[0] ? "#71e0c1" : "#a99cff" }))} scores={scores} />
+      {canExport ? <button type="button" onClick={exportRun} disabled={weights === null} className="rounded-xl border border-white/10 px-4 py-2 text-sm text-slate-200 hover:bg-white/[0.05] disabled:opacity-40">Export run as JSON</button> : null}
+      <WinnerBar models={models.map((model) => ({ ...model, personality: "local", color: model.id === selectedModels[0] ? "#71e0c1" : "#a99cff" }))} scores={scores} weights={weights} />
       <section className="studio-panel space-y-3">
         <div><h2 className="text-sm font-semibold text-slate-200">Recent run history</h2><p className="mt-1 text-xs text-slate-500">Up to 30 runs are saved in this browser. Older hosted and simulated runs remain restorable but are not selectable for new inference.</p></div>
-        {history.length ? <div className="space-y-2">{history.slice(0, 10).map((run) => <div key={run.id} className="flex flex-col gap-2 rounded-xl border border-white/[0.08] p-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><p className="truncate text-sm text-slate-200">{run.prompt}</p><p className="mt-1 text-xs text-slate-500">{new Date(run.createdAt).toLocaleString()} · {(run.durationMs / 1000).toFixed(1)}s</p></div><button type="button" onClick={() => restoreRun(run)} disabled={isStreaming} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-200 disabled:opacity-40">Restore run</button></div>)}</div> : <p className="text-sm text-slate-500">No saved runs yet. Complete a comparison to start a local history.</p>}
+        {history.length ? <div className="space-y-2">{history.slice(0, 10).map((run) => {
+          const runWeights = resolveScoreWeights(run.weights)
+          const hasCustomWeights = !areEqualWeights(runWeights)
+          return <div key={run.id} className="flex flex-col gap-2 rounded-xl border border-white/[0.08] p-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><p className="truncate text-sm text-slate-200">{run.prompt}</p><p className="mt-1 text-xs text-slate-500">{new Date(run.createdAt).toLocaleString()} · {(run.durationMs / 1000).toFixed(1)}s{hasCustomWeights ? " · Custom weights" : ""}</p></div><button type="button" onClick={() => restoreRun(run)} disabled={isStreaming} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-200 disabled:opacity-40">Restore run</button></div>
+        })}</div> : <p className="text-sm text-slate-500">No saved runs yet. Complete a comparison to start a local history.</p>}
       </section>
       <BenchmarkLibrary />
     </div>

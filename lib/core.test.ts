@@ -2,7 +2,20 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import { createSeededRandom, RESPONSE_TEMPLATES, streamResponse } from "./mock-engine"
 import { parseSSEChunks, type StreamChunkEvent } from "./stream-parser"
-import { determineWinner, emptyScore } from "./scoring"
+import {
+  areEqualWeights,
+  calculateWeightedScore,
+  DEFAULT_SCORE_WEIGHTS,
+  determineWinner,
+  emptyScore,
+  formatWeightedScore,
+  normalizeScoreWeights,
+  parseScoreWeightDrafts,
+  resolveScoreWeights,
+  sanitizeSavedRunWeights,
+  SCORE_RANGE,
+  validateScoreWeights,
+} from "./scoring"
 import { canTransitionBenchmarkRunStatus } from "./benchmark-contracts"
 import { providerErrorMessage, providerNetworkErrorMessage } from "./provider-errors"
 import { AVAILABLE_MODELS, RETIRED_MODELS, DEFAULT_PAIR, HF_MODELS } from "./models"
@@ -100,6 +113,166 @@ describe("winner determination", () => {
       a: { accuracy: 0, tone: 0, speed: 0 },
       b: { accuracy: 1, tone: 1, speed: 1 },
     }), "b")
+  })
+})
+
+describe("configurable scoring weights", () => {
+  it("uses equal-weight defaults when weights are omitted or empty", () => {
+    const omitted = validateScoreWeights(undefined)
+    const empty = validateScoreWeights({})
+    assert.equal(omitted.valid, true)
+    assert.equal(empty.valid, true)
+    if (omitted.valid && empty.valid) {
+      assert.deepEqual(omitted.weights, DEFAULT_SCORE_WEIGHTS)
+      assert.deepEqual(empty.weights, DEFAULT_SCORE_WEIGHTS)
+      assert.equal(omitted.totalWeight, 3)
+      assert.ok(Math.abs(omitted.normalizedWeights.accuracy + omitted.normalizedWeights.tone + omitted.normalizedWeights.speed - 1) < 1e-12)
+    }
+    assert.deepEqual(SCORE_RANGE, { min: 0, max: 10 })
+    assert.equal(calculateWeightedScore({ accuracy: 9, tone: 6, speed: 6 }), 7)
+  })
+
+  it("fills omitted partial weight fields with the default weight of 1", () => {
+    const partial = validateScoreWeights({ accuracy: 3 })
+    assert.equal(partial.valid, true)
+    if (partial.valid) {
+      assert.deepEqual(partial.weights, { accuracy: 3, tone: 1, speed: 1 })
+      assert.deepEqual(partial.normalizedWeights, { accuracy: 0.6, tone: 0.2, speed: 0.2 })
+    }
+    assert.equal(calculateWeightedScore({ accuracy: 10, tone: 5, speed: 5 }, { accuracy: 3 }), 8)
+  })
+
+  it("applies custom weights and normalizes scores to the 0-10 range", () => {
+    const scores = {
+      a: { accuracy: 9, tone: 5, speed: 5 },
+      b: { accuracy: 6, tone: 9, speed: 9 },
+    }
+    assert.equal(determineWinner(["a", "b"], scores), "b")
+    assert.equal(determineWinner(["a", "b"], scores, { accuracy: 3, tone: 1, speed: 1 }), "a")
+
+    const scaledSmall = calculateWeightedScore(scores.a, { accuracy: 3, tone: 1, speed: 1 })
+    const scaledLarge = calculateWeightedScore(scores.a, { accuracy: 60, tone: 20, speed: 20 })
+    assert.equal(scaledSmall, 7.4)
+    assert.equal(scaledLarge, 7.4)
+    assert.equal(determineWinner(["a", "b"], scores, { accuracy: 60, tone: 20, speed: 20 }), "a")
+  })
+
+  it("excludes zero-weighted criteria from totals and completion checks", () => {
+    const weights = { accuracy: 2, tone: 1, speed: 0 }
+    assert.equal(calculateWeightedScore({ accuracy: 8, tone: 5, speed: 10 }, weights), 7)
+    assert.equal(calculateWeightedScore({ accuracy: 8, tone: 5, speed: null }, weights), 7)
+    assert.equal(calculateWeightedScore({ accuracy: 8, tone: null, speed: 10 }, weights), null)
+    assert.equal(determineWinner(["a", "b"], {
+      a: { accuracy: 8, tone: 7, speed: null },
+      b: { accuracy: 7, tone: 7, speed: 10 },
+    }, weights), "a")
+    assert.equal(determineWinner(["a", "b"], {
+      a: { accuracy: 8, tone: null, speed: 10 },
+      b: { accuracy: 7, tone: 7, speed: 10 },
+    }, weights), null)
+  })
+
+  it("treats zero scores as valid numeric values under weighted scoring", () => {
+    assert.equal(calculateWeightedScore({ accuracy: 0, tone: 0, speed: 0 }, { accuracy: 3, tone: 2, speed: 1 }), 0)
+    assert.equal(determineWinner(["a", "b"], {
+      a: { accuracy: 0, tone: 10, speed: 10 },
+      b: { accuracy: 1, tone: 0, speed: 0 },
+    }, { accuracy: 1, tone: 0, speed: 0 }), "b")
+  })
+
+  it("detects ties accurately for custom integer and decimal weights", () => {
+    assert.equal(determineWinner(["a", "b"], {
+      a: { accuracy: 9, tone: 6, speed: 5 },
+      b: { accuracy: 7, tone: 9, speed: 5 },
+    }, { accuracy: 3, tone: 2, speed: 1 }), "tie")
+
+    assert.equal(determineWinner(["a", "b"], {
+      a: { accuracy: 1, tone: 2, speed: 3 },
+      b: { accuracy: 2, tone: 3, speed: 2 },
+    }, { accuracy: 0.1, tone: 0.2, speed: 0.3 }), "tie")
+  })
+
+  it("rejects invalid weight configurations deterministically", () => {
+    const invalidInputs: unknown[] = [
+      { accuracy: 0, tone: 0, speed: 0 },
+      { accuracy: -1, tone: 1, speed: 1 },
+      { accuracy: Number.NaN, tone: 1, speed: 1 },
+      { accuracy: Number.POSITIVE_INFINITY, tone: 1, speed: 1 },
+      { accuracy: Number.NEGATIVE_INFINITY, tone: 1, speed: 1 },
+      { accuracy: 1e308, tone: 1e308, speed: 1 },
+      null,
+      [1, 1, 1],
+      "invalid",
+      { accuracy: "2", tone: 1, speed: 1 },
+    ]
+    for (const invalid of invalidInputs) {
+      const result = validateScoreWeights(invalid)
+      assert.equal(result.valid, false)
+      if (!result.valid) assert.ok(result.error.length > 0)
+      assert.deepEqual(resolveScoreWeights(invalid), DEFAULT_SCORE_WEIGHTS)
+    }
+
+    assert.equal(normalizeScoreWeights({ accuracy: 0, tone: 0, speed: 0 }), null)
+    assert.equal(calculateWeightedScore({ accuracy: 8, tone: 8, speed: 8 }, { accuracy: -1, tone: 1, speed: 1 }), null)
+    assert.equal(determineWinner(["a", "b"], {
+      a: { accuracy: 9, tone: 9, speed: 9 },
+      b: { accuracy: 5, tone: 5, speed: 5 },
+    }, { accuracy: 0, tone: 0, speed: 0 }), null)
+  })
+
+  it("returns null for incomplete scores or invalid model pairs", () => {
+    const weights = { accuracy: 2, tone: 1, speed: 1 }
+    assert.equal(determineWinner(["a"], { a: { accuracy: 8, tone: 8, speed: 8 } }, weights), null)
+    assert.equal(determineWinner(["a", "b"], { a: { accuracy: 8, tone: 8, speed: 8 }, b: emptyScore() }, weights), null)
+    assert.equal(calculateWeightedScore({ accuracy: 8, tone: 8 }, weights), null)
+  })
+
+  it("formats weighted scores and detects equal weights cleanly", () => {
+    assert.equal(formatWeightedScore(8), "8")
+    assert.equal(formatWeightedScore(7.5), "7.5")
+    assert.equal(formatWeightedScore(22 / 3), "7.33")
+    assert.equal(formatWeightedScore(-0), "0")
+    assert.equal(areEqualWeights({ accuracy: 1, tone: 1, speed: 1 }), true)
+    assert.equal(areEqualWeights({ accuracy: 2, tone: 2, speed: 2 }), true)
+    assert.equal(areEqualWeights({ accuracy: 2, tone: 1, speed: 1 }), false)
+  })
+
+  it("parses decimal weight drafts without rejecting intermediate trailing dots or zeros", () => {
+    const trailingDot = parseScoreWeightDrafts({ accuracy: "1.", tone: "0.50", speed: "0" })
+    assert.equal(trailingDot.valid, true)
+    if (trailingDot.valid) {
+      assert.deepEqual(trailingDot.weights, { accuracy: 1, tone: 0.5, speed: 0 })
+    }
+    assert.equal(parseScoreWeightDrafts({ accuracy: "", tone: "1", speed: "1" }).valid, false)
+    assert.equal(parseScoreWeightDrafts({ accuracy: "-1", tone: "1", speed: "1" }).valid, false)
+    assert.equal(parseScoreWeightDrafts({ accuracy: "0", tone: "0", speed: "0" }).valid, false)
+    assert.equal(parseScoreWeightDrafts({ accuracy: "abc", tone: "1", speed: "1" }).valid, false)
+    assert.equal(parseScoreWeightDrafts({ accuracy: "0xff", tone: "1", speed: "1" }).valid, false)
+  })
+
+  it("retains modelLabels and other fields when sanitizing stored run weights", () => {
+    const runWithInvalidWeights = {
+      id: "run-1",
+      createdAt: "2026-12-27T01:00:00.000Z",
+      prompt: "Compare models",
+      selectedModels: ["m1", "m2"] as [string, string],
+      responses: { m1: "a", m2: "b" },
+      scores: {},
+      modelLabels: { m1: "Model One", m2: "Model Two" },
+      weights: { accuracy: 0, tone: 0, speed: 0 },
+      durationMs: 1000,
+    }
+    const sanitized = sanitizeSavedRunWeights(runWithInvalidWeights)
+    assert.equal("weights" in sanitized, false)
+    assert.deepEqual(sanitized.modelLabels, { m1: "Model One", m2: "Model Two" })
+
+    const runWithValidWeights = {
+      ...runWithInvalidWeights,
+      weights: { accuracy: 2, tone: 1, speed: 0 },
+    }
+    const preserved = sanitizeSavedRunWeights(runWithValidWeights)
+    assert.deepEqual(preserved.weights, { accuracy: 2, tone: 1, speed: 0 })
+    assert.deepEqual(preserved.modelLabels, { m1: "Model One", m2: "Model Two" })
   })
 })
 
