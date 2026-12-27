@@ -1,0 +1,54 @@
+name: Bug report
+description: Report a reproducible problem in AI-Benchmark.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Search existing issues first. Do not include private prompts, API keys, browser profile data, or other sensitive information."
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the affected workflow.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the selected model and a sanitized prompt or minimal test case.
+      placeholder: |
+        1. Open...
+        2. Select...
+        3. Run...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Browser, OS, and GPU
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - WebGPU compatibility
+        - Model download or initialization
+        - Streaming generation
+        - Benchmark catalogue or scoring
+        - Run history or browser storage
+        - Static deployment
+        - Other

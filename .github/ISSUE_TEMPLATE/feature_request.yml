@@ -1,0 +1,27 @@
+name: Feature request
+description: Propose an improvement to model comparison or evaluation workflows.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: "Search existing issues first. Describe the problem and expected outcome rather than prescribing only an implementation."
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What is currently difficult or unsupported?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Expected behavior
+      description: Describe the user-visible outcome.
+    validations:
+      required: true
+  - type: textarea
+    id: evaluation
+    attributes:
+      label: Evaluation or privacy considerations
+      description: Optional. Mention dataset licensing, reproducibility, local data, or performance considerations.
