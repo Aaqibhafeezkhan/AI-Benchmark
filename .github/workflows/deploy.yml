@@ -1,11 +1,7 @@
 name: Deploy
 
 on:
-  pull_request_target:
-    types:
-      - closed
-    branches:
-      - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,23 +12,22 @@ concurrency:
 
 jobs:
   build:
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pages: read
     steps:
-      - name: Checkout merged commit
+      - name: Checkout main
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: main
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
           cache: npm
-      - name: Install dependencies and refresh lockfile
-        run: npm install --no-audit --no-fund
+      - name: Install locked dependencies
+        run: npm ci
       - name: Lint
         run: npm run lint
       - name: Typecheck
@@ -49,7 +44,6 @@ jobs:
           path: ./out
 
   deploy:
-    if: github.event.pull_request.merged == true
     needs: build
     runs-on: ubuntu-latest
     permissions:

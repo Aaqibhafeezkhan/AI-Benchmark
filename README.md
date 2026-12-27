@@ -1,29 +1,33 @@
 # AI Benchmark
 
-AI Benchmark is a static, browser-based model comparison workspace. It uses WebLLM to run two selected open model variants locally through WebGPU, streams their responses side by side, and keeps a searchable directory of public evaluation suites.
+AI Benchmark is a static, browser-based model comparison workspace. It uses WebLLM to run selected open model variants locally through WebGPU, streams their responses side by side, and keeps a searchable directory of public evaluation suites.
 
-## What changed
+## What it does
 
-- Local inference through WebLLM and public prebuilt MLC model assets.
-- Two selected models are loaded into one engine and receive the same prompt.
-- Streaming responses, model download/loading progress, and WebGPU compatibility messaging.
-- No Hugging Face token, account, hosted inference endpoint, backend, or server-side secret.
-- Light and dark themes with a browser-persisted preference.
-- Up to 30 browser-local runs remain restorable, including older historical hosted/simulated records.
-- Static GitHub Pages export remains supported.
+- Runs supported open models locally in the browser through WebLLM and WebGPU.
+- Loads two selected models and sends them the same prompt.
+- Streams responses and model download/loading progress.
+- Explains WebGPU compatibility requirements and initialization failures.
+- Stores theme preference and a limited run history in browser storage.
+- Provides a searchable directory of public evaluation suites.
+- Supports static GitHub Pages export.
+
+The app does not require a Hugging Face token, hosted inference endpoint, backend, or server-side secret. Prompt processing and generation happen in the visitor's browser after model assets have been downloaded.
 
 ## Run locally
 
-Use Node 20 or a supported version from the package engine range.
+Use Node.js 20 or the version recorded in `.nvmrc`.
 
 ```bash
-npm install
+git clone https://github.com/Aaqibhafeezkhan/AI-Benchmark.git
+cd AI-Benchmark
+npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000/AI-Benchmark`.
+Open the local URL printed by Next.js.
 
-Quality checks:
+## Quality checks
 
 ```bash
 npm run lint
@@ -34,7 +38,7 @@ npm run build
 
 ## Local inference and model downloads
 
-WebLLM runs open model weights inside the browser and uses WebGPU for hardware acceleration. The app offers public prebuilt MLC variants:
+WebLLM runs open model weights inside the browser and uses WebGPU for hardware acceleration. The app offers public prebuilt MLC model variants:
 
 | Model | Approximate model memory |
 | --- | ---: |
@@ -43,11 +47,11 @@ WebLLM runs open model weights inside the browser and uses WebGPU for hardware a
 | SmolLM2 1.7B Instruct | ~1.8 GB |
 | Llama 3.2 3B Instruct | 2.2 GB |
 
-The first run downloads the selected model weights from public MLC assets. WebLLM uses the browser Cache API by default, so downloaded assets can be reused while the browser cache remains available. A model can take several minutes to download and initialize. Loading two models requires enough GPU memory for both, in addition to browser and operating-system memory. Close other GPU-heavy tabs if initialization fails.
+The first run downloads the selected model weights from public MLC assets. WebLLM uses the browser Cache API by default, so downloaded assets can be reused while the browser cache remains available. Loading two models requires enough GPU memory for both, in addition to browser and operating-system memory.
 
-A WebGPU-compatible browser and supported GPU/driver are required. If no adapter is available, the application explains the requirement and does not silently fall back to remote inference. The app is a static site; all prompt processing and generation happen in the visitor's browser after model assets have been downloaded.
+A WebGPU-compatible browser and supported GPU/driver are required. If no adapter is available, the application explains the requirement and does not silently fall back to remote inference.
 
-Local inference removes per-request provider credentials and keeps prompts on-device. It does not provide cloud-scale model quality or guarantee identical performance across hardware. Model weights have their own licences and terms; review each model's source and licence before use.
+Local inference removes per-request provider credentials and keeps prompts on-device. It does not provide cloud-scale model quality or guarantee identical performance across hardware. Model weights have their own licenses and terms; review each model's source and license before use.
 
 ## Theme preference and run history
 
@@ -57,11 +61,11 @@ The theme choice is saved in browser localStorage under `ai-benchmark:theme:v1`.
 
 The benchmark directory links to public evaluation repositories across knowledge, reasoning, mathematics, instruction following, coding, software engineering, agents, long context, and safety. It is a source catalogue, not a benchmark runner. Official benchmark suites may require separately licensed datasets, isolated code execution, browser/desktop environments, and their own grading harnesses. Starter prompts are examples and must not be represented as official benchmark questions or scores.
 
-The licence shown in each card refers to upstream repository code where verified. Dataset content, model weights, and leaderboard terms can differ. Check the official source before downloading or redistributing data.
+The license shown in each card refers to upstream repository code where verified. Dataset content, model weights, and leaderboard terms can differ. Check the official source before downloading or redistributing data.
 
 ## GitHub Pages deployment
 
-Set **Repository Settings → Pages → Build and deployment → Source → GitHub Actions**. After a pull request is merged into `main`, the single `.github/workflows/deploy.yml` workflow installs dependencies, runs lint, typecheck, tests, and the static build, then deploys the `out` directory. The workflow runs only for merged pull requests; closing without merging does not deploy.
+GitHub Pages deployment is **manual-only**. GitHub Actions does not run on pushes, pull requests, or merges. To validate and deploy the current `main` branch, open **Actions → Deploy → Run workflow**, select `main`, and start the workflow. It runs lint, typecheck, tests, and the static build before publishing the `out` directory.
 
 For a local static preview:
 
@@ -83,3 +87,15 @@ The static export uses the repository base path `/AI-Benchmark`.
 - `lib/scoring.ts`: manual score and winner calculation.
 
 See [Architecture](docs/ARCHITECTURE.md) for design details.
+
+## Contributing and community
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Security policy](SECURITY.md)
+- [Support](SUPPORT.md)
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
