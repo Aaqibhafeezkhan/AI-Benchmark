@@ -16,6 +16,15 @@ import {
   SCORE_RANGE,
   validateScoreWeights,
 } from "./scoring"
+import {
+  applyImportedRunToHistory,
+  createRunExportPayload,
+  MAX_IMPORT_BYTES,
+  parseImportedRun,
+  RUN_EXPORT_SCHEMA_VERSION,
+  validateImportFileSize,
+} from "./run-transfer"
+import type { SavedRun } from "./types"
 import { canTransitionBenchmarkRunStatus } from "./benchmark-contracts"
 import { providerErrorMessage, providerNetworkErrorMessage } from "./provider-errors"
 import { AVAILABLE_MODELS, RETIRED_MODELS, DEFAULT_PAIR, HF_MODELS } from "./models"
@@ -386,5 +395,316 @@ describe("open benchmark directory", () => {
   it("distinguishes code-runner and agent-environment suites", () => {
     assert.ok(LATEST_BENCHMARKS.some((item) => item.executionMode === "Code execution harness"))
     assert.ok(LATEST_BENCHMARKS.some((item) => item.executionMode === "Agent environment"))
+  })
+})
+
+describe("run export and import validation", () => {
+  const sampleModels = [
+    { id: "Llama-3.2-1B-Instruct-q4f16_1-MLC", label: "Llama 3.2 1B", size: "~879 MB", description: "Compact model" },
+    { id: "SmolLM2-360M-Instruct-q4f16_1-MLC", label: "SmolLM2 360M", size: "~872 MB", description: "Lightweight model" },
+  ]
+
+  const sampleScores = {
+    "Llama-3.2-1B-Instruct-q4f16_1-MLC": { accuracy: 9, tone: 8, speed: 7 },
+    "SmolLM2-360M-Instruct-q4f16_1-MLC": { accuracy: 7, tone: 7, speed: 9 },
+  }
+
+  const sampleResponses = {
+    "Llama-3.2-1B-Instruct-q4f16_1-MLC": "Concurrency structures multiple tasks; parallelism executes them simultaneously.",
+    "SmolLM2-360M-Instruct-q4f16_1-MLC": "Concurrency interleaves work while parallelism runs tasks at the same time.",
+  }
+
+  it("exports versioned runs and round-trips them cleanly", () => {
+    const payload = createRunExportPayload({
+      prompt: "Explain concurrency vs parallelism.",
+      models: sampleModels,
+      responses: sampleResponses,
+      scores: sampleScores,
+      createdAt: "2026-12-27T01:00:00.000Z",
+      exportedAt: "2026-12-27T01:05:00.000Z",
+      durationMs: 3250,
+    })
+
+    assert.equal(payload.schemaVersion, RUN_EXPORT_SCHEMA_VERSION)
+    assert.equal(payload.winner, "Llama-3.2-1B-Instruct-q4f16_1-MLC")
+
+    const imported = parseImportedRun(JSON.stringify(payload), {
+      idFactory: () => "imported-run-1",
+      now: () => "2026-12-27T02:00:00.000Z",
+    })
+    assert.equal(imported.ok, true)
+    if (imported.ok) {
+      assert.equal(imported.sourceFormat, "v1")
+      assert.equal(imported.winner, "Llama-3.2-1B-Instruct-q4f16_1-MLC")
+      assert.equal(imported.run.id, "imported-run-1")
+      assert.equal(imported.run.createdAt, "2026-12-27T01:00:00.000Z")
+      assert.equal(imported.run.importedAt, "2026-12-27T02:00:00.000Z")
+      assert.equal(imported.run.durationMs, 3250)
+      assert.deepEqual(imported.run.selectedModels, [sampleModels[0].id, sampleModels[1].id])
+      assert.deepEqual(imported.run.responses, sampleResponses)
+      assert.deepEqual(imported.run.scores, sampleScores)
+      assert.deepEqual(imported.run.modelLabels, {
+        [sampleModels[0].id]: "Llama 3.2 1B",
+        [sampleModels[1].id]: "SmolLM2 360M",
+      })
+    }
+  })
+
+  it("round-trips custom weights that reverse the equal-weight winner", () => {
+    const weights = { accuracy: 1, tone: 1, speed: 5 }
+    const payload = createRunExportPayload({ prompt: "Test", models: sampleModels, responses: sampleResponses, scores: sampleScores, weights })
+    assert.equal(determineWinner(sampleModels.map(model => model.id), sampleScores), sampleModels[0].id)
+    assert.equal(payload.winner, sampleModels[1].id)
+    assert.equal(payload.models[0].weightedScore, (9 + 8 + 5 * 7) / 7)
+    assert.deepEqual(payload.scoreRange, SCORE_RANGE)
+    for (const schemaVersion of [1, undefined]) {
+      const result = parseImportedRun(JSON.stringify({ ...payload, schemaVersion }))
+      assert.ok(result.ok)
+      assert.deepEqual(result.run.weights, weights)
+      assert.equal(result.winner, payload.winner)
+    }
+  })
+
+  it("restores zero-weight exclusions even with incomplete scores", () => {
+    const weights = { accuracy: 0, tone: 0, speed: 0.25 }
+    const scores = {
+      [sampleModels[0].id]: { accuracy: null, tone: null, speed: 0 },
+      [sampleModels[1].id]: { accuracy: null, tone: null, speed: 9 },
+    }
+    const payload = createRunExportPayload({ prompt: "Test", models: sampleModels, responses: sampleResponses, scores, weights })
+    const result = parseImportedRun(JSON.stringify(payload))
+    assert.ok(result.ok)
+    assert.deepEqual(result.run.weights, weights)
+    assert.equal(result.winner, sampleModels[1].id)
+    assert.equal(payload.models[0].weightedScore, 0)
+    assert.equal(payload.models[1].weightedScore, 9)
+  })
+
+  it("rejects malformed weights or contradictory winners without changing history", () => {
+    const payload = createRunExportPayload({ prompt: "Test", models: sampleModels, responses: sampleResponses, scores: sampleScores })
+    const history: SavedRun[] = []
+    for (const weights of [null, [], { speed: -1 }, { accuracy: "1" }, { unknown: 2 }, { accuracy: 0, tone: 0, speed: 0 }]) {
+      const result = applyImportedRunToHistory(JSON.stringify({ ...payload, weights }), history)
+      assert.equal(result.ok, false)
+      assert.equal(result.history, history)
+    }
+    for (const winner of [null, "tie", sampleModels[1].id]) {
+      assert.equal(parseImportedRun(JSON.stringify({ ...payload, winner })).ok, false)
+    }
+  })
+
+  it("accepts existing unversioned legacy exports", () => {
+    const legacyPayload = {
+      exportedAt: "2026-11-24T12:30:00.000Z",
+      prompt: "Summarize WebGPU advantages.",
+      models: [
+        { ...sampleModels[0], response: "Direct GPU access in the browser.", score: { accuracy: 8, tone: 8, speed: 8 } },
+        { ...sampleModels[1], response: "Runs models on-device.", score: null },
+      ],
+      winner: null,
+    }
+
+    const imported = parseImportedRun(JSON.stringify(legacyPayload), {
+      idFactory: () => "legacy-import",
+      now: () => "2026-12-27T02:00:00.000Z",
+    })
+    assert.equal(imported.ok, true)
+    if (imported.ok) {
+      assert.equal(imported.sourceFormat, "legacy-unversioned")
+      assert.deepEqual(resolveScoreWeights(imported.run.weights), DEFAULT_SCORE_WEIGHTS)
+      assert.equal(imported.winner, null)
+      assert.equal(imported.run.createdAt, "2026-11-24T12:30:00.000Z")
+      assert.equal(imported.run.durationMs, 0)
+      assert.deepEqual(imported.run.scores, {
+        [sampleModels[0].id]: { accuracy: 8, tone: 8, speed: 8 },
+      })
+    }
+  })
+
+  it("rejects malformed JSON and invalid top-level or model shapes", () => {
+    const badPayloads = [
+      "",
+      "   ",
+      "{not-valid-json",
+      "[]",
+      "\"string-payload\"",
+      "null",
+      JSON.stringify({ exportedAt: "2026-12-27T01:00:00.000Z", prompt: "   ", models: [], winner: null }),
+      JSON.stringify({ exportedAt: "2026-12-27T01:00:00.000Z", prompt: "Valid", models: [sampleModels[0]], winner: null }),
+      JSON.stringify({
+        exportedAt: "2026-12-27T01:00:00.000Z",
+        prompt: "Valid",
+        models: [
+          { ...sampleModels[0], response: "a", score: null },
+          { ...sampleModels[0], response: "b", score: null },
+        ],
+        winner: null,
+      }),
+      JSON.stringify({
+        exportedAt: "2026-12-27T01:00:00.000Z",
+        prompt: "Valid",
+        models: [
+          { id: "__proto__", label: "Bad", response: "a", score: null },
+          { ...sampleModels[1], response: "b", score: null },
+        ],
+        winner: null,
+      }),
+      JSON.stringify({
+        exportedAt: "2026-12-27T01:00:00.000Z",
+        prompt: "Valid",
+        models: [
+          { id: "m1", label: "Model 1", response: 123, score: null },
+          { ...sampleModels[1], response: "b", score: null },
+        ],
+        winner: null,
+      }),
+    ]
+    for (const payload of badPayloads) {
+      const result = parseImportedRun(payload)
+      assert.equal(result.ok, false)
+    }
+  })
+
+  it("rejects oversized payloads before or during parsing", () => {
+    assert.equal(validateImportFileSize(0).ok, false)
+    assert.equal(validateImportFileSize(-5).ok, false)
+    assert.equal(validateImportFileSize(MAX_IMPORT_BYTES + 1).ok, false)
+    assert.equal(validateImportFileSize(1024).ok, true)
+
+    const oversizedPayload = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: "2026-12-27T01:00:00.000Z",
+      prompt: "Oversized test",
+      models: [
+        { ...sampleModels[0], response: "x".repeat(MAX_IMPORT_BYTES + 64), score: null },
+        { ...sampleModels[1], response: "ok", score: null },
+      ],
+      winner: null,
+    })
+    const result = parseImportedRun(oversizedPayload)
+    assert.equal(result.ok, false)
+    if (!result.ok) assert.match(result.error, /size limit/i)
+
+    const declaredOversized = parseImportedRun("{}", { byteLength: MAX_IMPORT_BYTES + 10 })
+    assert.equal(declaredOversized.ok, false)
+    if (!declaredOversized.ok) assert.match(declaredOversized.error, /size limit/i)
+  })
+
+  it("rejects missing or invalid timestamps and duration values", () => {
+    const base = {
+      schemaVersion: 1,
+      prompt: "Timestamp check",
+      models: [
+        { ...sampleModels[0], response: "a", score: null },
+        { ...sampleModels[1], response: "b", score: null },
+      ],
+      winner: null,
+    }
+    const cases = [
+      { ...base },
+      { ...base, exportedAt: "not-a-timestamp" },
+      { ...base, exportedAt: "2026-12-27" },
+      { ...base, exportedAt: "2026-02-30T10:00:00.000Z" },
+      { ...base, exportedAt: "2026-12-27T01:00:00.000Z", createdAt: "invalid" },
+      { ...base, exportedAt: "2026-12-27T01:00:00.000Z", durationMs: -10 },
+    ]
+    for (const candidate of cases) {
+      const result = parseImportedRun(JSON.stringify(candidate))
+      assert.equal(result.ok, false)
+    }
+  })
+
+  it("rejects invalid score fields and invalid winners while accepting zero and partial null scores", () => {
+    const makePayload = (scoreA: unknown, winner: unknown = null) =>
+      JSON.stringify({
+        schemaVersion: 1,
+        exportedAt: "2026-12-27T01:00:00.000Z",
+        prompt: "Score validation",
+        models: [
+          { ...sampleModels[0], response: "a", score: scoreA },
+          { ...sampleModels[1], response: "b", score: { accuracy: 5, tone: 5, speed: 5 } },
+        ],
+        winner,
+      })
+
+    const invalidScores = [
+      { accuracy: 11, tone: 5, speed: 5 },
+      { accuracy: -1, tone: 5, speed: 5 },
+      { accuracy: "8", tone: 5, speed: 5 },
+      { accuracy: 8, tone: 5 },
+      { accuracy: 8, tone: 5, speed: 5, extra: 1 },
+      "bad-score",
+      [8, 8, 8],
+    ]
+    for (const invalidScore of invalidScores) {
+      assert.equal(parseImportedRun(makePayload(invalidScore)).ok, false)
+    }
+
+    assert.equal(parseImportedRun(makePayload({ accuracy: 5, tone: 5, speed: 5 }, "unknown-model")).ok, false)
+    assert.equal(parseImportedRun(makePayload({ accuracy: 5, tone: null, speed: 5 }, sampleModels[0].id)).ok, false)
+
+    const validPartialNull = parseImportedRun(makePayload({ accuracy: 0, tone: null, speed: 10 }, null))
+    assert.equal(validPartialNull.ok, true)
+    const validZeroScores = parseImportedRun(makePayload({ accuracy: 0, tone: 0, speed: 0 }, sampleModels[1].id))
+    assert.equal(validZeroScores.ok, true)
+    if (validZeroScores.ok) assert.equal(validZeroScores.winner, sampleModels[1].id)
+  })
+
+  it("rejects unsupported schema versions", () => {
+    const unsupportedVersions: unknown[] = [0, 2, 1.5, "1", null, {}]
+    for (const schemaVersion of unsupportedVersions) {
+      const payload = JSON.stringify({
+        schemaVersion,
+        exportedAt: "2026-12-27T01:00:00.000Z",
+        prompt: "Version check",
+        models: [
+          { ...sampleModels[0], response: "a", score: null },
+          { ...sampleModels[1], response: "b", score: null },
+        ],
+        winner: null,
+      })
+      const result = parseImportedRun(payload)
+      assert.equal(result.ok, false)
+      if (!result.ok) assert.match(result.error, /schema version/i)
+    }
+  })
+
+  it("leaves existing history unchanged when an import fails and prepends on success", () => {
+    const existing: SavedRun[] = [
+      {
+        id: "existing-1",
+        createdAt: "2026-12-26T10:00:00.000Z",
+        prompt: "Existing local run",
+        selectedModels: [sampleModels[0].id, sampleModels[1].id],
+        responses: sampleResponses,
+        scores: sampleScores,
+        durationMs: 1200,
+      },
+    ]
+
+    const failed = applyImportedRunToHistory("{bad-json", existing)
+    assert.equal(failed.ok, false)
+    assert.equal(failed.history, existing)
+    assert.equal(failed.history.length, 1)
+
+    const validPayload = JSON.stringify(
+      createRunExportPayload({
+        prompt: "Imported run",
+        models: sampleModels,
+        responses: sampleResponses,
+        scores: sampleScores,
+        exportedAt: "2026-12-27T01:10:00.000Z",
+      })
+    )
+    const succeeded = applyImportedRunToHistory(validPayload, existing, {
+      idFactory: () => "imported-2",
+      now: () => "2026-12-27T02:00:00.000Z",
+    })
+    assert.equal(succeeded.ok, true)
+    if (succeeded.ok) {
+      assert.equal(succeeded.history.length, 2)
+      assert.equal(succeeded.history[0].id, "imported-2")
+      assert.equal(succeeded.history[1].id, "existing-1")
+    }
   })
 })

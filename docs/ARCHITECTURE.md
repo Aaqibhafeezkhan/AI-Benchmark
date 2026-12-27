@@ -24,6 +24,8 @@ The theme key is `ai-benchmark:theme:v1`. The selected value is applied to the d
 
 Run history uses `ai-benchmark:run-history:v1` and stores up to 30 runs newest first. It contains the prompt, model identifiers, generated responses, manual scores, optional scoring weights, and duration. Reads and writes are guarded against malformed data and unavailable storage. Restored historical runs remain readable even if their previous provider identifiers are no longer selectable for new comparisons, and runs saved without weights default to equal weights (`1:1:1`).
 
+`lib/run-transfer.ts` exports `schemaVersion: 1` and accepts both version 1 and legacy unversioned JSON up to 512 KiB. It validates `exportedAt`, optional `createdAt` and duration, a non-empty prompt, two distinct models, responses, manual scores and any scoring weights. It recomputes the winner and rejects contradictory declarations. Imported runs get a new local ID and retain model labels. Only the latest pending read can update history, and starting inference or leaving the comparison cancels that update. Importing does not execute the prompt.
+
 ## Evaluation and scoring
 
 The comparison view records streamed responses and supports manual accuracy, tone (displayed as Clarity), and speed scoring with configurable criterion weights (`lib/scoring.ts`). Equal weights (`{ accuracy: 1, tone: 1, speed: 1 }`) are used by default, and omitted criterion weights in partial weight configurations fall back to `1`.

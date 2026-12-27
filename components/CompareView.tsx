@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react"
 import { PromptInput } from "@/components/PromptInput"
 import { ModelPane } from "@/components/ModelPane"
 import { Scorecard } from "@/components/Scorecard"
@@ -10,15 +10,13 @@ import { BenchmarkLibrary } from "@/components/BenchmarkLibrary"
 import { LOCAL_MODELS, DEFAULT_LOCAL_PAIR, type LocalModel } from "@/lib/local-models"
 import {
   areEqualWeights,
-  calculateWeightedScore,
   DEFAULT_SCORE_WEIGHTS,
-  determineWinner,
   emptyScore,
   resolveScoreWeights,
   sanitizeSavedRunWeights,
-  SCORE_RANGE,
   validateScoreWeights,
 } from "@/lib/scoring"
+import { applyImportedRunToHistory, createRunExportPayload, prependSavedRun, validateImportFileSize } from "@/lib/run-transfer"
 import type { SavedRun, ScoreEntry, ScoreWeights } from "@/lib/types"
 
 const HISTORY_KEY = "ai-benchmark:run-history:v1"
@@ -62,7 +60,7 @@ function persistHistory(next: SavedRun[]): boolean {
 function saveHistory(run: SavedRun, fallbackHistory: readonly SavedRun[]): { runs: SavedRun[]; persisted: boolean } {
   const stored = readHistory()
   const base = stored.unreadable ? fallbackHistory : stored.runs
-  const next = [run, ...base.filter((item) => item.id !== run.id)].slice(0, MAX_RUNS)
+  const next = prependSavedRun(base, run, MAX_RUNS)
   return { runs: next, persisted: !stored.unreadable && persistHistory(next) }
 }
 
@@ -92,6 +90,8 @@ export function CompareView() {
   const [deviceReady, setDeviceReady] = useState<boolean | null>(null)
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [activeModelLabels, setActiveModelLabels] = useState<Record<string, string>>({})
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const importRevision = useRef(0)
   const historyRef = useRef<SavedRun[]>([])
   const engineRef = useRef<Awaited<ReturnType<typeof createLocalEngine>> | null>(null)
   const engineKeyRef = useRef("")
@@ -121,6 +121,7 @@ export function CompareView() {
     void checkDevice()
     return () => {
       cancelled = true
+      importRevision.current += 1
       abortRef.current?.abort()
       if (engineRef.current) void engineRef.current.unload()
     }
@@ -130,6 +131,7 @@ export function CompareView() {
   const canExport = selectedModels.some((id) => Boolean(responses[id]))
 
   const handleModelChange = (slot: 0 | 1, modelId: string) => {
+    importRevision.current += 1
     setSelectedModels((current) => {
       const next = [...current] as [string, string]
       next[slot] = modelId
@@ -165,6 +167,7 @@ export function CompareView() {
       return
     }
 
+    importRevision.current += 1
     setIsStreaming(true)
     setResponses({})
     setScores({})
@@ -273,6 +276,7 @@ export function CompareView() {
   }
 
   function restoreRun(run: SavedRun) {
+    importRevision.current += 1
     setPrompt(run.prompt)
     setSelectedModels(run.selectedModels)
     setResponses(run.responses)
@@ -294,26 +298,60 @@ export function CompareView() {
       setError(validated.error)
       return
     }
-    const activeWeights = validated.weights
-    const payload = {
-      exportedAt: new Date().toISOString(),
+    const activeRun = historyRef.current.find(run => run.id === activeRunId)
+    const payload = createRunExportPayload({
       prompt,
-      models: models.map((model) => ({
-        ...model,
-        response: responses[model.id] || "",
-        score: scores[model.id] || null,
-        weightedScore: calculateWeightedScore(scores[model.id], activeWeights),
-      })),
-      weights: activeWeights,
-      scoreRange: SCORE_RANGE,
-      winner: determineWinner(selectedModels, scores, activeWeights),
-    }
+      models,
+      responses,
+      scores,
+      weights: validated.weights,
+      createdAt: activeRun?.createdAt,
+      durationMs: activeRun?.durationMs,
+    })
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }))
     const anchor = document.createElement("a")
     anchor.href = url
     anchor.download = "ai-benchmark-local-run.json"
     anchor.click()
     URL.revokeObjectURL(url)
+  }
+
+  async function handleImportFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ""
+    if (!file || isStreaming || abortRef.current) return
+    const revision = ++importRevision.current
+    const size = validateImportFileSize(file.size)
+    if (!size.ok) {
+      setError(size.error)
+      return
+    }
+
+    let text: string
+    try {
+      text = await file.text()
+    } catch {
+      if (revision === importRevision.current) setError("Could not read the selected JSON file.")
+      return
+    }
+    if (revision !== importRevision.current || abortRef.current) return
+    const stored = readHistory()
+    if (stored.unreadable) {
+      setError("Import cancelled because saved history could not be read.")
+      return
+    }
+    const result = applyImportedRunToHistory(text, stored.runs, { byteLength: file.size, maxRuns: MAX_RUNS })
+    if (!result.ok) {
+      setError(result.error)
+      return
+    }
+    if (!persistHistory(result.history)) {
+      setError("Could not save this import. Check the available browser storage.")
+      return
+    }
+    historyRef.current = result.history
+    setHistory(result.history)
+    restoreRun(result.run)
   }
 
   return (
@@ -333,15 +371,19 @@ export function CompareView() {
       <div className="grid gap-4 xl:grid-cols-2">
         {models.map((model) => <Scorecard key={model.id} modelId={model.id} modelLabel={model.label} modelColor={model.id === selectedModels[0] ? "#71e0c1" : "#a99cff"} score={scores[model.id]} weights={weights} disabled={!responses[model.id] || isStreaming} onScore={handleScore} />)}
       </div>
-      {canExport ? <button type="button" onClick={exportRun} disabled={weights === null} className="rounded-xl border border-white/10 px-4 py-2 text-sm text-slate-200 hover:bg-white/[0.05] disabled:opacity-40">Export run as JSON</button> : null}
+      <div className="flex flex-wrap items-center gap-3">
+        <input ref={fileInputRef} type="file" hidden accept="application/json,.json" disabled={isStreaming} onChange={(event) => void handleImportFile(event)} />
+        <button type="button" onClick={() => fileInputRef.current?.click()} disabled={isStreaming} className="rounded-xl border border-white/10 px-4 py-2 text-sm text-slate-200 hover:bg-white/[0.05] disabled:opacity-40">Import run JSON</button>
+        {canExport ? <button type="button" onClick={exportRun} disabled={weights === null} className="rounded-xl border border-white/10 px-4 py-2 text-sm text-slate-200 hover:bg-white/[0.05] disabled:opacity-40">Export run as JSON</button> : null}
+      </div>
       <WinnerBar models={models.map((model) => ({ ...model, personality: "local", color: model.id === selectedModels[0] ? "#71e0c1" : "#a99cff" }))} scores={scores} weights={weights} />
       <section className="studio-panel space-y-3">
         <div><h2 className="text-sm font-semibold text-slate-200">Recent run history</h2><p className="mt-1 text-xs text-slate-500">Up to 30 runs are saved in this browser. Older hosted and simulated runs remain restorable but are not selectable for new inference.</p></div>
         {history.length ? <div className="space-y-2">{history.slice(0, 10).map((run) => {
           const runWeights = resolveScoreWeights(run.weights)
           const hasCustomWeights = !areEqualWeights(runWeights)
-          return <div key={run.id} className="flex flex-col gap-2 rounded-xl border border-white/[0.08] p-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><p className="truncate text-sm text-slate-200">{run.prompt}</p><p className="mt-1 text-xs text-slate-500">{new Date(run.createdAt).toLocaleString()} · {(run.durationMs / 1000).toFixed(1)}s{hasCustomWeights ? " · Custom weights" : ""}</p></div><button type="button" onClick={() => restoreRun(run)} disabled={isStreaming} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-200 disabled:opacity-40">Restore run</button></div>
-        })}</div> : <p className="text-sm text-slate-500">No saved runs yet. Complete a comparison to start a local history.</p>}
+          return <div key={run.id} className="flex flex-col gap-2 rounded-xl border border-white/[0.08] p-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><p className="truncate text-sm text-slate-200">{run.prompt}</p><p className="mt-1 text-xs text-slate-500">{new Date(run.createdAt).toLocaleString()} · {(run.durationMs / 1000).toFixed(1)}s{hasCustomWeights ? " · Custom weights" : ""}{run.importedAt ? " · Imported" : ""}</p></div><button type="button" onClick={() => restoreRun(run)} disabled={isStreaming} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-200 disabled:opacity-40">Restore run</button></div>
+        })}</div> : <p className="text-sm text-slate-500">No saved runs yet. Complete a comparison or import a JSON run to start a local history.</p>}
       </section>
       <BenchmarkLibrary />
     </div>
