@@ -7,6 +7,7 @@ AI Benchmark is a static, browser-based model comparison workspace. It uses WebL
 - Runs supported open models locally in the browser through WebLLM and WebGPU.
 - Loads two selected models and sends them the same prompt.
 - Streams responses and model download/loading progress.
+- Supports manual accuracy, clarity, and speed scoring with configurable weights normalized to a 0-10 scale.
 - Explains WebGPU compatibility requirements and initialization failures.
 - Stores theme preference and a limited run history in browser storage.
 - Provides a searchable directory of public evaluation suites.
@@ -55,7 +56,7 @@ Local inference removes per-request provider credentials and keeps prompts on-de
 
 ## Theme preference and run history
 
-The theme choice is saved in browser localStorage under `ai-benchmark:theme:v1`. Run history is saved under `ai-benchmark:run-history:v1`, with a maximum of 30 entries. Both are browser-local and are cleared if the visitor clears site storage. Historical records are retained for viewing; only the current local WebLLM models can be selected for new runs.
+The theme choice is saved in browser localStorage under `ai-benchmark:theme:v1`. Run history is saved under `ai-benchmark:run-history:v1`, with a maximum of 30 entries, including any configured scoring weights (saved runs without weights default to equal `1:1:1` weighting). JSON exports also include the active weights, normalized `0-10` score range, and per-model weighted scores. Both are browser-local and are cleared if the visitor clears site storage. Historical records are retained for viewing; only the current local WebLLM models can be selected for new runs.
 
 ## Open benchmark directory
 
@@ -81,10 +82,11 @@ The static export uses the repository base path `/AI-Benchmark`.
 - `components/CompareView.tsx`: local engine lifecycle, concurrent streaming, scoring, export, and run history.
 - `components/PromptInput.tsx`: prompt and local model selection.
 - `components/ModelPane.tsx`: response streaming, progress, and copy action.
+- `components/ScoringWeightsPanel.tsx`: configurable manual weights for accuracy, clarity, and speed.
 - `components/ThemeToggle.tsx`: persistent light/dark preference.
 - `lib/local-models.ts`: supported prebuilt WebLLM model variants.
 - `components/BenchmarkLibrary.tsx`: searchable benchmark source directory.
-- `lib/scoring.ts`: manual score and winner calculation.
+- `lib/scoring.ts`: manual weighted scoring, weight validation, score normalization, and winner calculation.
 
 See [Architecture](docs/ARCHITECTURE.md) for design details.
 
