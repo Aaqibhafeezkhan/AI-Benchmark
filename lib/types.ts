@@ -31,7 +31,30 @@ export type SavedRun = {
   scores: Record<string, ScoreEntry>
   weights?: ScoreWeights
   modelLabels?: Record<string, string>
+  importedAt?: string
   durationMs: number
+}
+
+export type ExportedRunModel = {
+  id: string
+  label: string
+  size?: string
+  description?: string
+  response: string
+  score: ScoreEntry | null
+  weightedScore?: number | null
+}
+
+export type ExportedComparisonRun = {
+  schemaVersion: number
+  weights: ScoreWeights
+  scoreRange: { min: number; max: number }
+  exportedAt: string
+  createdAt?: string
+  durationMs?: number
+  prompt: string
+  models: [ExportedRunModel, ExportedRunModel]
+  winner: string | "tie" | null
 }
 
 export type CompareAction =
