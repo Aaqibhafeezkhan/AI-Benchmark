@@ -17,20 +17,22 @@ import {
   validateScoreWeights,
 } from "@/lib/scoring"
 import { applyImportedRunToHistory, createRunExportPayload, prependSavedRun, validateImportFileSize } from "@/lib/run-transfer"
-import { createRunTimer, formatRunTiming } from "@/lib/run-timing"
+import { formatRunTiming } from "@/lib/run-timing"
+import { createComparisonRunner, type CompareEngine, type ComparisonEvent, type ComparisonStage, type ComparisonRunner } from "@/lib/compare-run"
 import type { SavedRun, ScoreEntry, ScoreWeights } from "@/lib/types"
 
 const HISTORY_KEY = "ai-benchmark:run-history:v1"
 const MAX_RUNS = 30
 
-async function createLocalEngine(modelIds: string[], onProgress: (message: string) => void) {
+async function createLocalEngine(modelIds: [string, string], onProgress: (message: string) => void): Promise<CompareEngine> {
   const { CreateMLCEngine } = await import("@mlc-ai/web-llm")
-  return CreateMLCEngine(modelIds, {
+  const engine = await CreateMLCEngine(modelIds, {
     initProgressCallback: (report) => {
       const percentage = typeof report.progress === "number" ? Math.round(report.progress * 100) : 0
       onProgress(report.text || "Preparing model assets " + percentage + "%")
     },
   })
+  return engine as unknown as CompareEngine
 }
 
 function readHistory(): { runs: SavedRun[]; unreadable: boolean } {
@@ -88,15 +90,15 @@ export function CompareView() {
   const [history, setHistory] = useState<SavedRun[]>([])
   const [isStreaming, setIsStreaming] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [runStage, setRunStage] = useState<ComparisonStage | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [deviceReady, setDeviceReady] = useState<boolean | null>(null)
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [activeModelLabels, setActiveModelLabels] = useState<Record<string, string>>({})
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const importRevision = useRef(0)
   const historyRef = useRef<SavedRun[]>([])
-  const engineRef = useRef<Awaited<ReturnType<typeof createLocalEngine>> | null>(null)
-  const engineKeyRef = useRef("")
-  const abortRef = useRef<AbortController | null>(null)
+  const runnerRef = useRef<ComparisonRunner | null>(null)
 
   useEffect(() => {
     const initial = readHistory()
@@ -123,13 +125,47 @@ export function CompareView() {
     return () => {
       cancelled = true
       importRevision.current += 1
-      abortRef.current?.abort()
-      if (engineRef.current) void engineRef.current.unload()
+      void runnerRef.current?.dispose()
     }
   }, [])
 
   const models = selectedModels.map((id) => getModel(id, activeModelLabels))
   const canExport = selectedModels.some((id) => Boolean(responses[id]))
+
+  const handleRunEvent = useCallback((event: ComparisonEvent) => {
+    if (event.type === "stage") {
+      if (event.stage === "initializing" || event.stage === "generating") {
+        setRunStage(event.stage)
+        return
+      }
+      setRunStage(null)
+      setIsStreaming(false)
+      setProgress({})
+      if (event.stage === "cancelled") {
+        setNotice("Comparison cancelled. Responses already generated stay on screen, but this run was not saved to history.")
+      }
+      return
+    }
+    if (event.type === "progress") {
+      setProgress((current) => ({ ...current, [event.modelId]: event.message }))
+      return
+    }
+    if (event.type === "response") {
+      setResponses((current) => ({ ...current, [event.modelId]: event.content }))
+      return
+    }
+    if (event.type === "completed") {
+      setActiveRunId(event.run.id)
+      const saved = saveHistory(event.run, historyRef.current)
+      historyRef.current = saved.runs
+      setHistory(saved.runs)
+      if (!saved.persisted) {
+        setError("Comparison completed for this session but could not be saved in browser storage.")
+      }
+      return
+    }
+    setError(event.message)
+  }, [])
 
   const handleModelChange = (slot: 0 | 1, modelId: string) => {
     importRevision.current += 1
@@ -142,9 +178,10 @@ export function CompareView() {
     setScores({})
     setActiveRunId(null)
     setActiveModelLabels({})
+    setNotice(null)
   }
 
-  const handleCompare = useCallback(async () => {
+  const handleCompare = useCallback(() => {
     if (!prompt.trim() || isStreaming) return
     setError(null)
     if (weights === null) {
@@ -169,95 +206,22 @@ export function CompareView() {
     }
 
     importRevision.current += 1
+    setNotice(null)
     setIsStreaming(true)
+    setRunStage("initializing")
     setResponses({})
     setScores({})
     setProgress({})
     setActiveRunId(null)
     setActiveModelLabels({})
-    const createdAtMs = Date.now()
-    const runTimer = createRunTimer()
-    const controller = new AbortController()
-    abortRef.current = controller
-    const results: Record<string, string> = {}
-    const pairKey = selectedModels.join("::")
-
-    try {
-      if (!engineRef.current || engineKeyRef.current !== pairKey) {
-        if (engineRef.current) await engineRef.current.unload()
-        engineRef.current = null
-        engineKeyRef.current = ""
-        runTimer.startInitialization()
-        const engine = await createLocalEngine(selectedModels, (message) => {
-          if (!controller.signal.aborted) setProgress({ [selectedModels[0]]: message, [selectedModels[1]]: message })
-        })
-        runTimer.finishInitialization()
-        if (controller.signal.aborted) {
-          await engine.unload()
-          return
-        }
-        engineRef.current = engine
-        engineKeyRef.current = pairKey
-      }
-
-      const engine = engineRef.current
-      runTimer.startGeneration()
-      await Promise.all(selectedModels.map(async (modelId) => {
-        if (controller.signal.aborted) return
-        setProgress((current) => ({ ...current, [modelId]: "Generating locally on your device" }))
-        try {
-          const stream = await engine.chat.completions.create({
-            model: modelId,
-            messages: [{ role: "user", content: prompt }],
-            stream: true,
-            temperature: 0.7,
-            max_tokens: 1024,
-          })
-          for await (const chunk of stream as AsyncIterable<{ choices?: Array<{ delta?: { content?: string } }> }>) {
-            if (controller.signal.aborted) break
-            const content = chunk.choices?.[0]?.delta?.content
-            if (typeof content === "string" && content.length) {
-              results[modelId] = (results[modelId] || "") + content
-              setResponses((current) => ({ ...current, [modelId]: results[modelId] }))
-            }
-          }
-        } catch (cause) {
-          if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Local generation failed.")
-        }
-      }))
-
-      if (!controller.signal.aborted) {
-        const run: SavedRun = {
-          id: typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : "run-" + createdAtMs,
-          createdAt: new Date(createdAtMs).toISOString(),
-          prompt,
-          selectedModels: [...selectedModels] as [string, string],
-          responses: results,
-          scores: {},
-          weights: { ...weights },
-          durationMs: runTimer.finishGeneration(),
-          initializationDurationMs: runTimer.initializationDurationMs(),
-        }
-        setActiveRunId(run.id)
-        const saved = saveHistory(run, historyRef.current)
-        historyRef.current = saved.runs
-        setHistory(saved.runs)
-        if (!saved.persisted) {
-          setError("Comparison completed for this session but could not be saved in browser storage.")
-        }
-      }
-    } catch (cause) {
-      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Could not initialize local inference.")
-    } finally {
-      if (abortRef.current === controller) abortRef.current = null
-      setIsStreaming(false)
-      setProgress({})
+    if (!runnerRef.current) {
+      runnerRef.current = createComparisonRunner({ createEngine: createLocalEngine, emit: handleRunEvent })
     }
-  }, [prompt, selectedModels, isStreaming, deviceReady, weights])
+    void runnerRef.current.start({ models: selectedModels, prompt, weights })
+  }, [prompt, selectedModels, isStreaming, deviceReady, weights, handleRunEvent])
 
   function stopGeneration() {
-    abortRef.current?.abort()
-    if (engineRef.current) engineRef.current.interruptGenerate()
+    runnerRef.current?.cancel()
   }
 
   function updateActiveRun(changes: Pick<SavedRun, "scores"> | Required<Pick<SavedRun, "weights">>) {
@@ -292,6 +256,7 @@ export function CompareView() {
     setActiveRunId(run.id)
     setActiveModelLabels(run.modelLabels || {})
     setError(null)
+    setNotice(null)
   }
 
   function exportRun() {
@@ -326,7 +291,7 @@ export function CompareView() {
   async function handleImportFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     event.target.value = ""
-    if (!file || isStreaming || abortRef.current) return
+    if (!file || isStreaming || runnerRef.current?.isActive()) return
     const revision = ++importRevision.current
     const size = validateImportFileSize(file.size)
     if (!size.ok) {
@@ -341,7 +306,7 @@ export function CompareView() {
       if (revision === importRevision.current) setError("Could not read the selected JSON file.")
       return
     }
-    if (revision !== importRevision.current || abortRef.current) return
+    if (revision !== importRevision.current || runnerRef.current?.isActive()) return
     const stored = readHistory()
     if (stored.unreadable) {
       setError("Import cancelled because saved history could not be read.")
@@ -369,8 +334,9 @@ export function CompareView() {
       </div>
       {deviceReady === false ? <div role="alert" className="rounded-xl border border-red-300/20 bg-red-300/[0.05] p-4 text-sm text-red-200">This browser or device does not expose a WebGPU adapter. Use a current WebGPU-compatible browser on supported hardware. No remote inference fallback is used.</div> : null}
       {error ? <div role="alert" className="rounded-xl border border-red-300/20 bg-red-300/[0.05] p-3 text-sm text-red-200">{error}</div> : null}
-      <PromptInput prompt={prompt} selectedModels={selectedModels} models={LOCAL_MODELS} isStreaming={isStreaming} onPromptChange={setPrompt} onModelChange={handleModelChange} onCompare={() => void handleCompare()} />
-      {isStreaming ? <button type="button" onClick={stopGeneration} className="w-full rounded-xl border border-red-300/20 bg-red-300/[0.06] py-3 text-sm font-medium text-red-200">Stop generation</button> : null}
+      {notice ? <div role="status" className="rounded-xl border border-amber-300/20 bg-amber-300/[0.05] p-3 text-sm text-amber-100">{notice}</div> : null}
+      <PromptInput prompt={prompt} selectedModels={selectedModels} models={LOCAL_MODELS} isStreaming={isStreaming} onPromptChange={setPrompt} onModelChange={handleModelChange} onCompare={handleCompare} />
+      {isStreaming ? <div className="flex flex-col gap-3 rounded-xl border border-amber-300/20 bg-amber-300/[0.05] px-4 py-3 sm:flex-row sm:items-center sm:justify-between"><p className="text-xs text-amber-100">{runStage === "initializing" ? "Setting up local models on this device." : "Generating responses from both models."} Cancel stops both models; responses already shown stay on screen and the run is not saved.</p><button type="button" onClick={stopGeneration} className="h-10 shrink-0 rounded-xl border border-red-300/20 bg-red-300/[0.06] px-4 text-sm font-medium text-red-200">Cancel comparison</button></div> : null}
       <div className="grid gap-4 xl:grid-cols-2">
         {models.map((model) => <ModelPane key={model.id} model={model} response={responses[model.id] || ""} isStreaming={isStreaming && Boolean(progress[model.id])} progress={progress[model.id] || ""} />)}
       </div>

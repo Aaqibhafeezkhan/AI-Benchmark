@@ -1,0 +1,190 @@
+import { createRunTimer } from "./run-timing"
+import type { SavedRun, ScoreWeights } from "./types"
+
+export type ComparisonStage = "initializing" | "generating" | "completed" | "cancelled" | "failed"
+
+export type CompareEngineChunk = { choices?: Array<{ delta?: { content?: string } }> }
+
+export type CompareEngineStream = AsyncIterable<CompareEngineChunk>
+
+export type CompareEngineRequest = {
+  model: string
+  messages: Array<{ role: "user"; content: string }>
+  stream: true
+  temperature: number
+  max_tokens: number
+}
+
+export type CompareEngine = {
+  unload: () => Promise<void> | void
+  interruptGenerate?: () => void
+  chat: {
+    completions: {
+      create: (request: CompareEngineRequest) => Promise<CompareEngineStream>
+    }
+  }
+}
+
+export type ComparisonEvent =
+  | { type: "stage"; stage: ComparisonStage }
+  | { type: "progress"; modelId: string; message: string }
+  | { type: "response"; modelId: string; content: string }
+  | { type: "completed"; run: SavedRun }
+  | { type: "error"; message: string }
+
+export type ComparisonInput = {
+  models: [string, string]
+  prompt: string
+  weights: ScoreWeights
+}
+
+export type ComparisonOutcome = {
+  status: "completed" | "cancelled" | "failed"
+  run: SavedRun | null
+  responses: Record<string, string>
+}
+
+export type ComparisonRunnerOptions = {
+  createEngine: (modelIds: [string, string], onProgress: (message: string) => void) => Promise<CompareEngine>
+  emit: (event: ComparisonEvent) => void
+  createId?: (createdAtMs: number) => string
+  now?: () => number
+}
+
+export type ComparisonRunner = {
+  start: (input: ComparisonInput) => Promise<ComparisonOutcome>
+  cancel: () => boolean
+  isActive: () => boolean
+  dispose: () => Promise<void>
+}
+
+function defaultCreateId(createdAtMs: number): string {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : "run-" + createdAtMs
+}
+
+export function createComparisonRunner(options: ComparisonRunnerOptions): ComparisonRunner {
+  const createId = options.createId ?? defaultCreateId
+  const now = options.now ?? (() => Date.now())
+  let engine: CompareEngine | null = null
+  let engineKey = ""
+  let active: AbortController | null = null
+  let disposed = false
+
+  function stopGeneration(): void {
+    if (engine && typeof engine.interruptGenerate === "function") engine.interruptGenerate()
+  }
+
+  function cancel(): boolean {
+    const controller = active
+    if (!controller) return false
+    active = null
+    controller.abort()
+    stopGeneration()
+    options.emit({ type: "stage", stage: "cancelled" })
+    return true
+  }
+
+  async function dispose(): Promise<void> {
+    disposed = true
+    const controller = active
+    active = null
+    if (controller) controller.abort()
+    stopGeneration()
+    const current = engine
+    engine = null
+    engineKey = ""
+    if (current) await current.unload()
+  }
+
+  async function start(input: ComparisonInput): Promise<ComparisonOutcome> {
+    const results: Record<string, string> = {}
+    if (disposed) return { status: "cancelled", run: null, responses: results }
+    const controller = new AbortController()
+    active = controller
+    const { models, prompt, weights } = input
+    const createdAtMs = now()
+    const timer = createRunTimer()
+    const pairKey = models.join("::")
+    const signal = controller.signal
+    const emit = (event: ComparisonEvent) => {
+      if (!signal.aborted) options.emit(event)
+    }
+    try {
+      emit({ type: "stage", stage: "initializing" })
+      if (!engine || engineKey !== pairKey) {
+        const previous = engine
+        engine = null
+        engineKey = ""
+        if (previous) await previous.unload()
+        if (signal.aborted) return { status: "cancelled", run: null, responses: results }
+        timer.startInitialization()
+        const created = await options.createEngine(models, (message) => {
+          emit({ type: "progress", modelId: models[0], message })
+          emit({ type: "progress", modelId: models[1], message })
+        })
+        if (signal.aborted) {
+          await created.unload()
+          return { status: "cancelled", run: null, responses: results }
+        }
+        timer.finishInitialization()
+        engine = created
+        engineKey = pairKey
+      }
+      const activeEngine = engine
+      if (!activeEngine) throw new Error("Local inference engine is unavailable.")
+      emit({ type: "stage", stage: "generating" })
+      timer.startGeneration()
+      await Promise.all(models.map(async (modelId) => {
+        if (signal.aborted) return
+        emit({ type: "progress", modelId, message: "Generating locally on your device" })
+        try {
+          const stream = await activeEngine.chat.completions.create({
+            model: modelId,
+            messages: [{ role: "user", content: prompt }],
+            stream: true,
+            temperature: 0.7,
+            max_tokens: 1024,
+          })
+          for await (const chunk of stream) {
+            if (signal.aborted) break
+            const content = chunk.choices?.[0]?.delta?.content
+            if (typeof content === "string" && content.length) {
+              results[modelId] = (results[modelId] || "") + content
+              emit({ type: "response", modelId, content: results[modelId] })
+            }
+          }
+        } catch (cause) {
+          if (!signal.aborted) {
+            emit({ type: "error", message: cause instanceof Error ? cause.message : "Local generation failed." })
+          }
+        }
+      }))
+      if (signal.aborted) return { status: "cancelled", run: null, responses: results }
+      const run: SavedRun = {
+        id: createId(createdAtMs),
+        createdAt: new Date(createdAtMs).toISOString(),
+        prompt,
+        selectedModels: [...models] as [string, string],
+        responses: results,
+        scores: {},
+        weights: { ...weights },
+        durationMs: timer.finishGeneration(),
+        initializationDurationMs: timer.initializationDurationMs(),
+      }
+      emit({ type: "completed", run })
+      emit({ type: "stage", stage: "completed" })
+      return { status: "completed", run, responses: results }
+    } catch (cause) {
+      if (!signal.aborted) {
+        emit({ type: "error", message: cause instanceof Error ? cause.message : "Could not initialize local inference." })
+        emit({ type: "stage", stage: "failed" })
+        return { status: "failed", run: null, responses: results }
+      }
+      return { status: "cancelled", run: null, responses: results }
+    } finally {
+      if (active === controller) active = null
+    }
+  }
+
+  return { start, cancel, isActive: () => active !== null, dispose }
+}
