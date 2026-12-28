@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import { createSeededRandom, RESPONSE_TEMPLATES, streamResponse } from "./mock-engine"
-import { parseSSEChunks, type StreamChunkEvent } from "./stream-parser"
+import { parseSSEChunks, readSSEStream, type StreamChunkEvent } from "./stream-parser"
 import {
   areEqualWeights,
   calculateWeightedScore,
@@ -89,6 +89,62 @@ describe("SSE parser", () => {
     const payload = '\n\ndata: malformed-json\n\ndata: {"choices":[{"delta":{"content":"ok"}}]}\n\n\ndata: [DONE]\n\ndata: {"choices":[{"delta":{"content":"ignored"}}]}\n\n'
     const events = await collectEvents(byteChunks(new TextEncoder().encode(payload), 7))
     assert.deepEqual(events, [{ content: "ok", done: false }, { done: true }])
+  })
+
+  it("cancels a pending reader immediately when the signal aborts", async () => {
+    const controller = new AbortController()
+    let cancelled = false
+    let resolvePullStarted!: () => void
+    const pullStarted = new Promise<void>(resolve => {
+      resolvePullStarted = resolve
+    })
+    const stream = new ReadableStream<Uint8Array>({
+      pull() {
+        resolvePullStarted()
+      },
+      cancel() {
+        cancelled = true
+      },
+    }, { highWaterMark: 0 })
+    const iterator = readSSEStream(stream, controller.signal)
+    const pending = iterator.next()
+
+    await pullStarted
+    controller.abort()
+
+    assert.deepEqual(await pending, { done: true, value: undefined })
+    assert.equal(cancelled, true)
+    assert.equal(stream.locked, false)
+    assert.deepEqual(await iterator.next(), { done: true, value: undefined })
+  })
+
+  it("cancels an already-aborted stream before starting to read", async () => {
+    const controller = new AbortController()
+    controller.abort()
+    let cancelled = false
+    const stream = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true
+      },
+    })
+
+    const iterator = readSSEStream(stream, controller.signal)
+    assert.deepEqual(await iterator.next(), { done: true, value: undefined })
+    assert.equal(cancelled, true)
+    assert.equal(stream.locked, false)
+  })
+
+  it("preserves upstream read errors and releases the reader lock", async () => {
+    const failure = new Error("upstream stream failed")
+    const stream = new ReadableStream<Uint8Array>({
+      pull() {
+        throw failure
+      },
+    })
+    const iterator = readSSEStream(stream)
+
+    await assert.rejects(iterator.next(), error => error === failure)
+    assert.equal(stream.locked, false)
   })
 
   it("flushes a final event without a trailing blank line", async () => {
