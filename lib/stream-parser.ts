@@ -68,6 +68,13 @@ export async function* readSSEStream(
   signal?: AbortSignal
 ): AsyncGenerator<StreamChunkEvent> {
   const reader = stream.getReader()
+  const cancelPendingRead = () => {
+    void reader.cancel().catch(() => undefined)
+  }
+
+  if (signal?.aborted) cancelPendingRead()
+  else signal?.addEventListener("abort", cancelPendingRead, { once: true })
+
   async function* chunks(): AsyncGenerator<Uint8Array> {
     try {
       while (!signal?.aborted) {
@@ -76,6 +83,7 @@ export async function* readSSEStream(
         yield item.value
       }
     } finally {
+      signal?.removeEventListener("abort", cancelPendingRead)
       await reader.cancel().catch(() => undefined)
       reader.releaseLock()
     }
