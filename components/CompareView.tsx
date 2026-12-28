@@ -17,6 +17,7 @@ import {
   validateScoreWeights,
 } from "@/lib/scoring"
 import { applyImportedRunToHistory, createRunExportPayload, prependSavedRun, validateImportFileSize } from "@/lib/run-transfer"
+import { createRunTimer, formatRunTiming } from "@/lib/run-timing"
 import type { SavedRun, ScoreEntry, ScoreWeights } from "@/lib/types"
 
 const HISTORY_KEY = "ai-benchmark:run-history:v1"
@@ -174,7 +175,8 @@ export function CompareView() {
     setProgress({})
     setActiveRunId(null)
     setActiveModelLabels({})
-    const startedAt = Date.now()
+    const createdAtMs = Date.now()
+    const runTimer = createRunTimer()
     const controller = new AbortController()
     abortRef.current = controller
     const results: Record<string, string> = {}
@@ -185,9 +187,11 @@ export function CompareView() {
         if (engineRef.current) await engineRef.current.unload()
         engineRef.current = null
         engineKeyRef.current = ""
+        runTimer.startInitialization()
         const engine = await createLocalEngine(selectedModels, (message) => {
           if (!controller.signal.aborted) setProgress({ [selectedModels[0]]: message, [selectedModels[1]]: message })
         })
+        runTimer.finishInitialization()
         if (controller.signal.aborted) {
           await engine.unload()
           return
@@ -197,6 +201,7 @@ export function CompareView() {
       }
 
       const engine = engineRef.current
+      runTimer.startGeneration()
       await Promise.all(selectedModels.map(async (modelId) => {
         if (controller.signal.aborted) return
         setProgress((current) => ({ ...current, [modelId]: "Generating locally on your device" }))
@@ -223,14 +228,15 @@ export function CompareView() {
 
       if (!controller.signal.aborted) {
         const run: SavedRun = {
-          id: typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : "run-" + startedAt,
-          createdAt: new Date(startedAt).toISOString(),
+          id: typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : "run-" + createdAtMs,
+          createdAt: new Date(createdAtMs).toISOString(),
           prompt,
           selectedModels: [...selectedModels] as [string, string],
           responses: results,
           scores: {},
           weights: { ...weights },
-          durationMs: Date.now() - startedAt,
+          durationMs: runTimer.finishGeneration(),
+          initializationDurationMs: runTimer.initializationDurationMs(),
         }
         setActiveRunId(run.id)
         const saved = saveHistory(run, historyRef.current)
@@ -307,6 +313,7 @@ export function CompareView() {
       weights: validated.weights,
       createdAt: activeRun?.createdAt,
       durationMs: activeRun?.durationMs,
+      initializationDurationMs: activeRun?.initializationDurationMs,
     })
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }))
     const anchor = document.createElement("a")
@@ -378,11 +385,11 @@ export function CompareView() {
       </div>
       <WinnerBar models={models.map((model) => ({ ...model, personality: "local", color: model.id === selectedModels[0] ? "#71e0c1" : "#a99cff" }))} scores={scores} weights={weights} />
       <section className="studio-panel space-y-3">
-        <div><h2 className="text-sm font-semibold text-slate-200">Recent run history</h2><p className="mt-1 text-xs text-slate-500">Up to 30 runs are saved in this browser. Older hosted and simulated runs remain restorable but are not selectable for new inference.</p></div>
+        <div><h2 className="text-sm font-semibold text-slate-200">Recent run history</h2><p className="mt-1 text-xs text-slate-500">Up to 30 runs are saved in this browser. Durations separate response generation from model setup. Older hosted and simulated runs remain restorable but are not selectable for new inference.</p></div>
         {history.length ? <div className="space-y-2">{history.slice(0, 10).map((run) => {
           const runWeights = resolveScoreWeights(run.weights)
           const hasCustomWeights = !areEqualWeights(runWeights)
-          return <div key={run.id} className="flex flex-col gap-2 rounded-xl border border-white/[0.08] p-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><p className="truncate text-sm text-slate-200">{run.prompt}</p><p className="mt-1 text-xs text-slate-500">{new Date(run.createdAt).toLocaleString()} · {(run.durationMs / 1000).toFixed(1)}s{hasCustomWeights ? " · Custom weights" : ""}{run.importedAt ? " · Imported" : ""}</p></div><button type="button" onClick={() => restoreRun(run)} disabled={isStreaming} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-200 disabled:opacity-40">Restore run</button></div>
+          return <div key={run.id} className="flex flex-col gap-2 rounded-xl border border-white/[0.08] p-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><p className="truncate text-sm text-slate-200">{run.prompt}</p><p className="mt-1 text-xs text-slate-500">{new Date(run.createdAt).toLocaleString()} · {formatRunTiming(run.durationMs, run.initializationDurationMs)}{hasCustomWeights ? " · Custom weights" : ""}{run.importedAt ? " · Imported" : ""}</p></div><button type="button" onClick={() => restoreRun(run)} disabled={isStreaming} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-200 disabled:opacity-40">Restore run</button></div>
         })}</div> : <p className="text-sm text-slate-500">No saved runs yet. Complete a comparison or import a JSON run to start a local history.</p>}
       </section>
       <BenchmarkLibrary />

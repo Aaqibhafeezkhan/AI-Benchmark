@@ -30,6 +30,7 @@ import { providerErrorMessage, providerNetworkErrorMessage } from "./provider-er
 import { AVAILABLE_MODELS, RETIRED_MODELS, DEFAULT_PAIR, HF_MODELS } from "./models"
 import { parseHuggingFaceModelCatalog } from "./hf-catalog"
 import { LATEST_BENCHMARKS } from "./benchmarks"
+import { createRunTimer, formatRunTiming } from "./run-timing"
 
 async function collectMock(prompt: string, seed: number): Promise<string> {
   const controller = new AbortController()
@@ -663,11 +664,56 @@ describe("run export and import validation", () => {
       { ...base, exportedAt: "2026-02-30T10:00:00.000Z" },
       { ...base, exportedAt: "2026-12-27T01:00:00.000Z", createdAt: "invalid" },
       { ...base, exportedAt: "2026-12-27T01:00:00.000Z", durationMs: -10 },
+      { ...base, exportedAt: "2026-12-27T01:00:00.000Z", durationMs: "10" },
+      { ...base, exportedAt: "2026-12-27T01:00:00.000Z", initializationDurationMs: -10 },
+      { ...base, exportedAt: "2026-12-27T01:00:00.000Z", initializationDurationMs: "10" },
+      { ...base, exportedAt: "2026-12-27T01:00:00.000Z", initializationDurationMs: null },
     ]
     for (const candidate of cases) {
       const result = parseImportedRun(JSON.stringify(candidate))
       assert.equal(result.ok, false)
     }
+  })
+
+  it("exports and imports generation and initialization durations separately, with legacy fallback", () => {
+    const payload = createRunExportPayload({
+      prompt: "Timing export",
+      models: sampleModels,
+      responses: sampleResponses,
+      scores: sampleScores,
+      createdAt: "2026-12-27T01:00:00.000Z",
+      exportedAt: "2026-12-27T02:00:00.000Z",
+      durationMs: 4250,
+      initializationDurationMs: 9000,
+    })
+    assert.equal(payload.durationMs, 4250)
+    assert.equal(payload.initializationDurationMs, 9000)
+
+    const imported = parseImportedRun(JSON.stringify(payload), { idFactory: () => "imported-timing" })
+    assert.equal(imported.ok, true)
+    if (imported.ok) {
+      assert.equal(imported.run.durationMs, 4250)
+      assert.equal(imported.run.initializationDurationMs, 9000)
+    }
+
+    const legacyPayload = { ...payload }
+    delete legacyPayload.initializationDurationMs
+    const legacy = parseImportedRun(JSON.stringify(legacyPayload), { idFactory: () => "imported-legacy" })
+    assert.equal(legacy.ok, true)
+    if (legacy.ok) {
+      assert.equal(legacy.run.durationMs, 4250)
+      assert.equal("initializationDurationMs" in legacy.run, false)
+    }
+
+    const exportedLegacy = createRunExportPayload({
+      prompt: "Legacy timing",
+      models: sampleModels,
+      responses: sampleResponses,
+      scores: sampleScores,
+      durationMs: 1000,
+    })
+    assert.equal(exportedLegacy.durationMs, 1000)
+    assert.equal("initializationDurationMs" in exportedLegacy, false)
   })
 
   it("rejects invalid score fields and invalid winners while accepting zero and partial null scores", () => {
@@ -762,5 +808,93 @@ describe("run export and import validation", () => {
       assert.equal(succeeded.history[0].id, "imported-2")
       assert.equal(succeeded.history[1].id, "existing-1")
     }
+  })
+})
+
+describe("run timing phases", () => {
+  function deferred() {
+    let resolve!: () => void
+    const promise = new Promise<void>((done) => { resolve = done })
+    return { promise, resolve }
+  }
+
+  async function flush() {
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+
+  it("measures delayed initialization and response streams without overlapping", async () => {
+    let clock = 100
+    const timer = createRunTimer(() => clock)
+    const initGate = deferred()
+    const firstStream = deferred()
+    const secondStream = deferred()
+    const timeline: string[] = []
+
+    const run = (async () => {
+      timer.startInitialization()
+      timeline.push("init:start")
+      await initGate.promise
+      const initMs = timer.finishInitialization()
+      timeline.push("init:finish")
+      timer.startGeneration()
+      timeline.push("generation:start")
+      await Promise.all([
+        firstStream.promise.then(() => timeline.push("stream:a")),
+        secondStream.promise.then(() => timeline.push("stream:b")),
+      ])
+      const generationMs = timer.finishGeneration()
+      timeline.push("generation:finish")
+      return { initMs, generationMs }
+    })()
+
+    clock = 250
+    initGate.resolve()
+    await flush()
+    assert.equal(timer.initializationDurationMs(), 150)
+    assert.equal(timer.generationDurationMs(), 0)
+
+    clock = 400
+    firstStream.resolve()
+    await flush()
+    assert.equal(timer.generationDurationMs(), 0)
+
+    clock = 550
+    secondStream.resolve()
+    const { initMs, generationMs } = await run
+    assert.equal(initMs, 150)
+    assert.equal(generationMs, 300)
+    assert.equal(timer.initializationDurationMs(), 150)
+    assert.equal(initMs + generationMs, 450)
+    assert.deepEqual(timeline, [
+      "init:start",
+      "init:finish",
+      "generation:start",
+      "stream:a",
+      "stream:b",
+      "generation:finish",
+    ])
+  })
+
+  it("records zero initialization time for a warm run and rejects overlapping phases", () => {
+    let clock = 800
+    const timer = createRunTimer(() => clock)
+    timer.startGeneration()
+    clock = 950
+    assert.equal(timer.finishGeneration(), 150)
+    assert.equal(timer.initializationDurationMs(), 0)
+
+    const guarded = createRunTimer(() => clock)
+    guarded.startInitialization()
+    assert.throws(() => guarded.startGeneration(), /finish before generation/i)
+    guarded.finishInitialization()
+    guarded.startGeneration()
+    assert.throws(() => guarded.startInitialization(), /after generation/i)
+  })
+
+  it("formats legacy and new timing labels without hiding setup time", () => {
+    assert.equal(formatRunTiming(2500), "2.5s recorded")
+    assert.equal(formatRunTiming(2500, 0), "2.5s generation")
+    assert.equal(formatRunTiming(2500, 11000), "2.5s generation · 11.0s model setup")
+    assert.equal(formatRunTiming(Number.NaN, 11000), "0.0s generation · 11.0s model setup")
   })
 })
