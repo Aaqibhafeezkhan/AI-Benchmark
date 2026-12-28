@@ -59,6 +59,7 @@ export type BuildRunExportInput = {
   weights?: ScoreWeights
   createdAt?: string
   durationMs?: number
+  initializationDurationMs?: number
   exportedAt?: string
 }
 
@@ -262,6 +263,13 @@ export function createRunExportPayload(input: BuildRunExportInput): ExportedComp
   if (typeof input.durationMs === "number" && Number.isFinite(input.durationMs) && input.durationMs >= 0) {
     payload.durationMs = input.durationMs
   }
+  if (
+    typeof input.initializationDurationMs === "number" &&
+    Number.isFinite(input.initializationDurationMs) &&
+    input.initializationDurationMs >= 0
+  ) {
+    payload.initializationDurationMs = input.initializationDurationMs
+  }
   return payload
 }
 
@@ -332,6 +340,16 @@ export function parseImportedRun(rawJson: string, options: ImportRunOptions = {}
     return { ok: false, error: "Export contains an invalid durationMs value." }
   }
 
+  const rawInitializationDurationMs = parsed.initializationDurationMs
+  if (
+    rawInitializationDurationMs !== undefined &&
+    (typeof rawInitializationDurationMs !== "number" ||
+      !Number.isFinite(rawInitializationDurationMs) ||
+      rawInitializationDurationMs < 0)
+  ) {
+    return { ok: false, error: "Export contains an invalid initializationDurationMs value." }
+  }
+
   const rawPrompt = parsed.prompt
   if (typeof rawPrompt !== "string" || rawPrompt.trim().length === 0) {
     return { ok: false, error: "Export must include a non-empty prompt." }
@@ -400,6 +418,9 @@ export function parseImportedRun(rawJson: string, options: ImportRunOptions = {}
       [secondModel.id]: secondModel.label,
     },
     importedAt,
+  }
+  if (rawInitializationDurationMs !== undefined) {
+    run.initializationDurationMs = rawInitializationDurationMs
   }
 
   return {

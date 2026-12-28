@@ -33,6 +33,7 @@ export type SavedRun = {
   modelLabels?: Record<string, string>
   importedAt?: string
   durationMs: number
+  initializationDurationMs?: number
 }
 
 export type ExportedRunModel = {
@@ -52,6 +53,7 @@ export type ExportedComparisonRun = {
   exportedAt: string
   createdAt?: string
   durationMs?: number
+  initializationDurationMs?: number
   prompt: string
   models: [ExportedRunModel, ExportedRunModel]
   winner: string | "tie" | null
