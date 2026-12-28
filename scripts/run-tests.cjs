@@ -17,4 +17,4 @@ require.extensions[".ts"] = (module, filename) => {
 
 require(path.resolve(__dirname, "../lib/core.test.ts"))
 require(path.resolve(__dirname, "../lib/local-models.test.ts"))
-require(path.resolve(__dirname, "../lib/prompt-presets.test.ts"))
+require(path.resolve(__dirname, "../lib/compare-run.test.ts"))
