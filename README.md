@@ -10,6 +10,7 @@ AI Benchmark is a static, browser-based model comparison workspace. It uses WebL
 - Supports manual accuracy, clarity, and speed scoring with configurable weights normalized to a 0-10 scale.
 - Explains WebGPU compatibility requirements and initialization failures.
 - Stores theme preference and a limited run history in browser storage.
+- Saves reusable prompt presets in browser storage without sending them to a server.
 - Provides a searchable directory of public evaluation suites.
 - Supports static GitHub Pages export.
 
@@ -54,9 +55,11 @@ A WebGPU-compatible browser and supported GPU/driver are required. If no adapter
 
 Local inference removes per-request provider credentials and keeps prompts on-device. It does not provide cloud-scale model quality or guarantee identical performance across hardware. Model weights have their own licenses and terms; review each model's source and license before use.
 
-## Theme preference and run history
+## Theme preference, run history and prompt presets
 
 The theme choice is saved in browser localStorage under `ai-benchmark:theme:v1`. Run history is saved under `ai-benchmark:run-history:v1`, with a maximum of 30 entries, including any configured scoring weights (saved runs without weights default to equal `1:1:1` weighting). JSON exports also include the active weights, normalized `0-10` score range, and per-model weighted scores. Both are browser-local and are cleared if the visitor clears site storage. Historical records are retained for viewing; only the current local WebLLM models can be selected for new runs.
+
+Prompt presets are saved under `ai-benchmark:prompt-presets:v1` with a maximum of 20 presets, 60-character names and prompt text up to 4,000 characters. Names are trimmed, internal whitespace is collapsed and duplicates are rejected case-insensitively. Loading a preset only fills the prompt editor; it does not start a comparison or change the selected models. Stored data is validated on read and invalid entries are ignored.
 
 Use **Import run JSON** to reopen a version 1 (`schemaVersion: 1`) or older unversioned export without running a model. The browser checks the 512 KiB file limit, timestamps, prompt, two model responses, scores and optional weights. The winner is recomputed from the scores and weights. A conflicting winner or unsupported file leaves history unchanged.
 
@@ -82,13 +85,14 @@ The static export uses the repository base path `/AI-Benchmark`.
 ## Project structure
 
 - `components/CompareView.tsx`: local engine lifecycle, concurrent streaming, scoring, export/import, and run history.
-- `components/PromptInput.tsx`: prompt and local model selection.
+- `components/PromptInput.tsx`: prompt, local prompt presets and local model selection.
 - `components/ModelPane.tsx`: response streaming, progress, and copy action.
 - `components/ScoringWeightsPanel.tsx`: configurable manual weights for accuracy, clarity, and speed.
 - `components/ThemeToggle.tsx`: persistent light/dark preference.
 - `lib/local-models.ts`: supported prebuilt WebLLM model variants.
 - `components/BenchmarkLibrary.tsx`: searchable benchmark source directory.
 - `lib/run-transfer.ts`: versioned exports and local JSON import validation.
+- `lib/prompt-presets.ts`: prompt preset validation, limits and browser storage helpers.
 - `lib/scoring.ts`: manual weighted scoring, weight validation, score normalization, and winner calculation.
 
 See [Architecture](docs/ARCHITECTURE.md) for design details.
