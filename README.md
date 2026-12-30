@@ -71,7 +71,7 @@ The license shown in each card refers to upstream repository code where verified
 
 ## GitHub Pages deployment
 
-GitHub Pages deployment is **manual-only**. GitHub Actions does not run on pushes, pull requests, or merges. To validate and deploy the current `main` branch, open **Actions → Deploy → Run workflow**, select `main`, and start the workflow. It runs lint, typecheck, tests, and the static build before publishing the `out` directory.
+GitHub Pages deployment is **manual-only**. GitHub Actions does not run on pushes, pull requests, or merges. To publish the current `main` branch, open **Actions → Deploy → Run workflow**, select `main`, and start the workflow. The single job installs the locked dependencies, builds the static `out/` directory once, and publishes it to GitHub Pages. Run lint, typecheck, and tests locally as separate validation steps; they are not part of the deployment workflow.
 
 For a local static preview:
 
