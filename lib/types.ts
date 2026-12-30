@@ -22,6 +22,11 @@ export type ScoreWeights = {
   speed: number
 }
 
+export type RunEnvironment = {
+  webgpuAdapterAvailable: boolean
+  logicalCoresBucket: "unknown" | "1-2" | "3-4" | "5-8" | "9+"
+}
+
 export type SavedRun = {
   id: string
   createdAt: string
@@ -34,6 +39,7 @@ export type SavedRun = {
   importedAt?: string
   durationMs: number
   initializationDurationMs?: number
+  environment?: RunEnvironment
 }
 
 export type ExportedRunModel = {
@@ -54,6 +60,7 @@ export type ExportedComparisonRun = {
   createdAt?: string
   durationMs?: number
   initializationDurationMs?: number
+  environment?: RunEnvironment
   prompt: string
   models: [ExportedRunModel, ExportedRunModel]
   winner: string | "tie" | null

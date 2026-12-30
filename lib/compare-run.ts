@@ -1,5 +1,5 @@
 import { createRunTimer } from "./run-timing"
-import type { SavedRun, ScoreWeights } from "./types"
+import type { RunEnvironment, SavedRun, ScoreWeights } from "./types"
 
 export type ComparisonStage = "initializing" | "generating" | "completed" | "cancelled" | "failed"
 
@@ -36,6 +36,7 @@ export type ComparisonInput = {
   models: [string, string]
   prompt: string
   weights: ScoreWeights
+  environment?: RunEnvironment
 }
 
 export type ComparisonOutcome = {
@@ -55,6 +56,8 @@ export type ComparisonRunner = {
   start: (input: ComparisonInput) => Promise<ComparisonOutcome>
   cancel: () => boolean
   isActive: () => boolean
+  unload: () => Promise<void>
+  hasLoadedEngine: () => boolean
   dispose: () => Promise<void>
 }
 
@@ -68,6 +71,8 @@ export function createComparisonRunner(options: ComparisonRunnerOptions): Compar
   let engine: CompareEngine | null = null
   let engineKey = ""
   let active: AbortController | null = null
+  let activeTask: Promise<ComparisonOutcome> | null = null
+  let unloading = false
   let disposed = false
 
   function stopGeneration(): void {
@@ -84,21 +89,49 @@ export function createComparisonRunner(options: ComparisonRunnerOptions): Compar
     return true
   }
 
+  async function unload(): Promise<void> {
+    if (disposed || unloading) return
+    unloading = true
+    try {
+      if (active) cancel()
+      const pending = activeTask
+      if (pending) await pending
+      const current = engine
+      if (!current) return
+      await current.unload()
+      if (engine === current) {
+        engine = null
+        engineKey = ""
+      }
+    } finally {
+      unloading = false
+    }
+  }
+
   async function dispose(): Promise<void> {
+    if (disposed) return
     disposed = true
     const controller = active
     active = null
-    if (controller) controller.abort()
-    stopGeneration()
+    if (controller) {
+      controller.abort()
+      stopGeneration()
+    }
+    const pending = activeTask
+    if (pending) await pending
     const current = engine
-    engine = null
-    engineKey = ""
-    if (current) await current.unload()
+    if (current) {
+      await current.unload()
+      if (engine === current) {
+        engine = null
+        engineKey = ""
+      }
+    }
   }
 
-  async function start(input: ComparisonInput): Promise<ComparisonOutcome> {
+  async function run(input: ComparisonInput): Promise<ComparisonOutcome> {
     const results: Record<string, string> = {}
-    if (disposed) return { status: "cancelled", run: null, responses: results }
+    if (disposed || unloading) return { status: "cancelled", run: null, responses: results }
     const controller = new AbortController()
     active = controller
     const { models, prompt, weights } = input
@@ -170,6 +203,7 @@ export function createComparisonRunner(options: ComparisonRunnerOptions): Compar
         weights: { ...weights },
         durationMs: timer.finishGeneration(),
         initializationDurationMs: timer.initializationDurationMs(),
+        ...(input.environment ? { environment: { ...input.environment } } : {}),
       }
       emit({ type: "completed", run })
       emit({ type: "stage", stage: "completed" })
@@ -186,5 +220,23 @@ export function createComparisonRunner(options: ComparisonRunnerOptions): Compar
     }
   }
 
-  return { start, cancel, isActive: () => active !== null, dispose }
+  function start(input: ComparisonInput): Promise<ComparisonOutcome> {
+    if (disposed || unloading || active || activeTask) {
+      return Promise.resolve({ status: "cancelled", run: null, responses: {} })
+    }
+    const task = run(input)
+    activeTask = task
+    return task.finally(() => {
+      if (activeTask === task) activeTask = null
+    })
+  }
+
+  return {
+    start,
+    cancel,
+    isActive: () => active !== null,
+    unload,
+    hasLoadedEngine: () => engine !== null,
+    dispose,
+  }
 }

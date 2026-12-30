@@ -108,3 +108,13 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
+
+
+## Saved benchmark workflows
+
+- Run a versioned prompt suite from JSON. Suites are limited to 50 cases, 4,000 characters per prompt and 128 KB total, and run sequentially so completed cases remain in history when a later case is cancelled.
+- Compare any two saved runs side by side, including different model pairs, prompts, timings, responses and manual scores.
+- Run history is stored locally, capped at the newest 30 entries, shown in pages of 10, and can be cleared after confirmation.
+- Scoring weights are separately persisted after validation. Restoring a historical run does not overwrite the current preference.
+- Each saved/exported run may include coarse environment metadata (WebGPU availability and a logical-core bucket). No GPU name, device identifier or raw hardware count is stored.
+- Loaded local models can be unloaded after generation. Unloading cancels and waits for an active task before releasing the engine; saved history is unaffected.

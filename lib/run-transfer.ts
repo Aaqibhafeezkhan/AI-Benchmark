@@ -1,5 +1,6 @@
 import { calculateWeightedScore, determineWinner, SCORE_CRITERIA, SCORE_RANGE, validateScoreWeights } from "./scoring"
-import type { ExportedComparisonRun, ExportedRunModel, SavedRun, ScoreEntry, ScoreWeights } from "./types"
+import type { ExportedComparisonRun, ExportedRunModel, RunEnvironment, SavedRun, ScoreEntry, ScoreWeights } from "./types"
+import { validateRunEnvironment } from "./run-environment"
 
 export const RUN_EXPORT_SCHEMA_VERSION = 1
 export const MAX_IMPORT_BYTES = 512 * 1024
@@ -60,6 +61,7 @@ export type BuildRunExportInput = {
   createdAt?: string
   durationMs?: number
   initializationDurationMs?: number
+  environment?: RunEnvironment
   exportedAt?: string
 }
 
@@ -270,6 +272,11 @@ export function createRunExportPayload(input: BuildRunExportInput): ExportedComp
   ) {
     payload.initializationDurationMs = input.initializationDurationMs
   }
+  if (input.environment !== undefined) {
+    const environment = validateRunEnvironment(input.environment)
+    if (!environment) throw new Error("Run environment metadata is invalid.")
+    payload.environment = environment
+  }
   return payload
 }
 
@@ -350,6 +357,12 @@ export function parseImportedRun(rawJson: string, options: ImportRunOptions = {}
     return { ok: false, error: "Export contains an invalid initializationDurationMs value." }
   }
 
+  const rawEnvironment = parsed.environment
+  const environment = rawEnvironment === undefined ? undefined : validateRunEnvironment(rawEnvironment)
+  if (rawEnvironment !== undefined && !environment) {
+    return { ok: false, error: "Export contains invalid environment metadata." }
+  }
+
   const rawPrompt = parsed.prompt
   if (typeof rawPrompt !== "string" || rawPrompt.trim().length === 0) {
     return { ok: false, error: "Export must include a non-empty prompt." }
@@ -418,6 +431,7 @@ export function parseImportedRun(rawJson: string, options: ImportRunOptions = {}
       [secondModel.id]: secondModel.label,
     },
     importedAt,
+    ...(environment ? { environment } : {}),
   }
   if (rawInitializationDurationMs !== undefined) {
     run.initializationDurationMs = rawInitializationDurationMs
