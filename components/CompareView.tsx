@@ -18,6 +18,7 @@ import {
 } from "@/lib/scoring"
 import { applyImportedRunToHistory, createRunExportPayload, prependSavedRun, validateImportFileSize } from "@/lib/run-transfer"
 import { formatRunTiming } from "@/lib/run-timing"
+import { HISTORY_PAGE_SIZE, getNextHistoryCount, getVisibleHistoryCount } from "@/lib/history-display"
 import { createComparisonRunner, type CompareEngine, type ComparisonEvent, type ComparisonStage, type ComparisonRunner } from "@/lib/compare-run"
 import type { SavedRun, ScoreEntry, ScoreWeights } from "@/lib/types"
 
@@ -88,6 +89,7 @@ export function CompareView() {
   const [weightsResetSignal, setWeightsResetSignal] = useState(0)
   const [progress, setProgress] = useState<Record<string, string>>({})
   const [history, setHistory] = useState<SavedRun[]>([])
+  const [visibleHistoryCount, setVisibleHistoryCount] = useState(HISTORY_PAGE_SIZE)
   const [isStreaming, setIsStreaming] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [runStage, setRunStage] = useState<ComparisonStage | null>(null)
@@ -352,11 +354,22 @@ export function CompareView() {
       <WinnerBar models={models.map((model) => ({ ...model, personality: "local", color: model.id === selectedModels[0] ? "#71e0c1" : "#a99cff" }))} scores={scores} weights={weights} />
       <section className="studio-panel space-y-3">
         <div><h2 className="text-sm font-semibold text-slate-200">Recent run history</h2><p className="mt-1 text-xs text-slate-500">Up to 30 runs are saved in this browser. Durations separate response generation from model setup. Older hosted and simulated runs remain restorable but are not selectable for new inference.</p></div>
-        {history.length ? <div className="space-y-2">{history.slice(0, 10).map((run) => {
+        {history.length ? <div id="run-history-list" className="space-y-2">{history.slice(0, getVisibleHistoryCount(visibleHistoryCount, history.length)).map((run) => {
           const runWeights = resolveScoreWeights(run.weights)
           const hasCustomWeights = !areEqualWeights(runWeights)
           return <div key={run.id} className="flex flex-col gap-2 rounded-xl border border-white/[0.08] p-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><p className="truncate text-sm text-slate-200">{run.prompt}</p><p className="mt-1 text-xs text-slate-500">{new Date(run.createdAt).toLocaleString()} · {formatRunTiming(run.durationMs, run.initializationDurationMs)}{hasCustomWeights ? " · Custom weights" : ""}{run.importedAt ? " · Imported" : ""}</p></div><button type="button" onClick={() => restoreRun(run)} disabled={isStreaming} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-200 disabled:opacity-40">Restore run</button></div>
         })}</div> : <p className="text-sm text-slate-500">No saved runs yet. Complete a comparison or import a JSON run to start a local history.</p>}
+        {history.length > HISTORY_PAGE_SIZE ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-slate-500">{getVisibleHistoryCount(visibleHistoryCount, history.length)} of {history.length} saved runs shown</p>
+            {getVisibleHistoryCount(visibleHistoryCount, history.length) < history.length ? (
+              <button type="button" onClick={() => setVisibleHistoryCount((current) => getNextHistoryCount(current, history.length))} aria-controls="run-history-list" className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-200">Show more runs</button>
+            ) : null}
+            {getVisibleHistoryCount(visibleHistoryCount, history.length) > HISTORY_PAGE_SIZE ? (
+              <button type="button" onClick={() => setVisibleHistoryCount(HISTORY_PAGE_SIZE)} aria-controls="run-history-list" className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-200">Show fewer runs</button>
+            ) : null}
+          </div>
+        ) : null}
       </section>
       <BenchmarkLibrary />
     </div>
