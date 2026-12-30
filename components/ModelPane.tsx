@@ -1,6 +1,7 @@
 "use client"
 
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
+import { createCopyFeedbackController, type CopyFeedbackStatus } from "@/lib/copy-feedback"
 import type { LocalModel } from "@/lib/local-models"
 
 interface ModelPaneProps {
@@ -11,18 +12,32 @@ interface ModelPaneProps {
 }
 
 export function ModelPane({ model, response, isStreaming, progress }: ModelPaneProps) {
-  const [copied, setCopied] = useState(false)
+  const [copyStatus, setCopyStatus] = useState<CopyFeedbackStatus>(null)
+  const controllerRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null)
+
+  useEffect(() => {
+    const controller = createCopyFeedbackController({
+      writeText: async text => {
+        if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable")
+        await navigator.clipboard.writeText(text)
+      },
+      schedule: callback => window.setTimeout(callback, 1500),
+      cancel: handle => window.clearTimeout(handle as number),
+      onStatus: setCopyStatus,
+    })
+    controllerRef.current = controller
+    return () => {
+      controller.dispose()
+      controllerRef.current = null
+    }
+  }, [])
 
   async function copyResponse() {
     if (!response) return
-    try {
-      await navigator.clipboard.writeText(response)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1500)
-    } catch {
-      setCopied(false)
-    }
+    await controllerRef.current?.copy(response)
   }
+
+  const copyLabel = copyStatus === "copied" ? "Copied" : copyStatus === "error" ? "Try copying again" : "Copy response"
 
   return (
     <section className="min-w-0 overflow-hidden rounded-2xl border border-white/[0.08] bg-slate-950/65" aria-label={model.label + " response"}>
@@ -39,8 +54,10 @@ export function ModelPane({ model, response, isStreaming, progress }: ModelPaneP
       </div>
       <div className="flex items-center justify-between border-t border-white/[0.06] px-4 py-2.5 text-[10px] text-slate-500">
         <span>{isStreaming ? "Generating on this device" : response ? "Response ready" : "No response yet"}</span>
-        <button type="button" onClick={copyResponse} disabled={!response} className="text-teal-200 disabled:opacity-40">{copied ? "Copied" : "Copy response"}</button>
+        <button type="button" onClick={copyResponse} disabled={!response} className="text-teal-200 disabled:opacity-40">{copyLabel}</button>
       </div>
+      {copyStatus === "error" ? <p role="status" aria-live="polite" className="border-t border-white/[0.06] px-4 py-2 text-xs text-rose-200">Could not copy this response. Check browser clipboard permissions and retry.</p> : null}
+      {copyStatus === "copied" ? <p role="status" aria-live="polite" className="sr-only">Response copied to clipboard.</p> : null}
     </section>
   )
 }
